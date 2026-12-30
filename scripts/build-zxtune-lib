@@ -1,0 +1,44 @@
+#!/usr/bin/bash
+
+# Compilation de la bibliothèque zxtune + shim C (retrozxtune) dans l'étape
+# "zxtune-build". Le .so est déposé dans /out : l'étape finale le copie par
+# COPY --from, donc la chaîne C++ et l'arbre 3rdparty n'entrent jamais dans
+# l'image.
+#
+# zxtune n'est pas distribué en bibliothèque sur Linux desktop : on le compile
+# depuis une archive épinglée (GitHub, empreinte vérifiée) et on ajoute notre
+# shim `apps/retro-shim/` (API C stable : ouvrir, durée, Render continu, Seek).
+# Le rendu en continu permet la boucle naturelle des formats (le driver émulé
+# boucle seul, comme zxtune-qt), sans WAV temporaire ni détection PCM.
+
+set -eoux pipefail
+
+# gcc-c++ + make : zxtune est du C++20 (GNU make, pas de CMake) ; curl/tar pour
+# l'archive (déjà dans l'image de base mais explicites).
+dnf5 -y install gcc gcc-c++ make
+
+ZXTUNE_VERSION="af8dbbc463e17cd1766229c9939ed28418ec1de8"
+ZXTUNE_SHA256="cea0135e9a7ae777c3d7dda8d89fa86a9122eae73b617e324518951b240d3960"
+ZXTUNE_URL="https://github.com/vitamin-caig/zxtune/archive/${ZXTUNE_VERSION}.tar.gz"
+
+mkdir -p /w
+curl -fsSL --retry 5 --retry-delay 10 --retry-connrefused --connect-timeout 20 --max-time 600 \
+    "$ZXTUNE_URL" -o /w/zxtune.tar.gz
+echo "${ZXTUNE_SHA256}  /w/zxtune.tar.gz" | sha256sum -c -
+tar -xzf /w/zxtune.tar.gz -C /w --strip-components=1
+
+# Le shim est copié dans l'arbre zxtune : son Makefile pointe dirs.root := ../..
+# et réutilise les listes de bibliothèques internes (comme le JNI Android).
+mkdir -p /w/apps/retro-shim
+cp /w/shim/Makefile /w/shim/shim.cpp /w/apps/retro-shim/
+
+# GCC 16 ne tire plus <cstdint> transitivement par <string> : encoding.h utilise
+# uint16_t sans l'inclure. `include/string_type.h` passe par types.h.
+if ! grep -q '#include "types.h"' /w/include/string_type.h; then
+    sed -i 's|#include <string>|#include "types.h"\n#include <string>|' /w/include/string_type.h
+fi
+
+make -C /w/apps/retro-shim platform=linux -j"$(nproc)"
+
+install -Dm755 /w/bin/linux/release/libretrozxtune.so /out/libretrozxtune.so
+echo "libretrozxtune compilée : $(stat -c %s /out/libretrozxtune.so) octets"

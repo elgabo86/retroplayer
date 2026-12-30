@@ -1,0 +1,6 @@
+# build local (alsa.pc + lien libasound)
+.build/
+target/
+# Python
+__pycache__/
+*.pyc

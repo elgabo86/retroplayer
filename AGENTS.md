@@ -1,0 +1,379 @@
+# RetroPlayer — contrat du dépôt
+
+Navigateur et lecteur de bandes-son de jeux rétro (joshw.info), GUI egui.
+Le code vit **ici** dans le dépôt `elgabo86/retroplayer` ; l'application est
+publiée sous forme d'image OCI (`ghcr.io/elgabo86/retroplayer`, binaire
+`retroplayer` + `libretrozxtune.so`) et **consommée par Gablue** via
+`COPY --from` (aucune compilation RetroPlayer/zxtune dans les builds d'image
+Gablue). Le `.desktop` et les icônes installés restent dans le dépôt Gablue
+(`files/system/all/usr/share/...`).
+
+Architecture : `libretrozxtune.so` (zxtune épinglé compilé + shim C maison,
+`zxtune-lib/`) rend le PCM en process. En boucle naturelle, `Player` laisse le
+moteur zxtune vivant (`LiveStream`) : le driver émulé boucle seul, comme
+zxtune-qt. Le PCM fini + `LoopSource` (raccord PCM 2 ms) reste pour les A/B
+explicites, les formats vgmstream et les exports (`rodio` joue dans les deux cas).
+
+## Nom et périmètre
+
+L'application s'appelle **RetroPlayer** : paquets `retroplayer` /
+`retroplayer-core`, binaire `retroplayer`, app_id Wayland `retroplayer`, cache
+`~/.cache/retroplayer`, variables `RETROPLAYER_*`.
+
+Elle a porté le nom **GTracker** du 22/11 au 09/12/2026, avec un arrangeur
+multitrack (mixer, tempo, découpe, projet) : cet arrangeur est **retiré** sur
+demande user (09/12), le retour au simple lecteur est fait dans un seul commit
+(jamais de renommage partiel, l'image pointerait sur un binaire absent).
+
+Les données déjà sur le poste sont reprises, pas perdues : `util::cache_root`
+renomme `~/.cache/gtracker` → `~/.cache/retroplayer` au premier lancement (et
+`gtracker.db` → `retroplayer.db`), et `GTRACKER_CACHE`/`GTRACKER_RAM_MB` restent
+acceptés en repli. Les exports déjà présents dans `~/Musique/GTracker/` ne
+bougent pas ; les nouveaux vont dans `~/Musique/RetroPlayer/`.
+
+## Publication de l'image OCI
+
+- `Containerfile` (racine), multi-stage, construit l'image `scratch` publiée
+  sur `ghcr.io/elgabo86/retroplayer:latest` par `.github/workflows/build.yml`
+  (push `main`, PR pour validation, `workflow_dispatch`) :
+  - `zxtune-lib/` (`Makefile`, `shim.cpp`) copié dans `/w/shim` + `scripts/build-zxtune-lib`
+    compile zxtune (archive GitHub épinglée `af8dbbc463e17cd1766229c9939ed28418ec1de8`,
+    sha256 vérifié, patch GCC 16 `include/string_type.h`) + shim C →
+    `/out/libretrozxtune.so` (~18 Mo, deps `libstdc++/libm/libgcc_s/libc` seulement).
+  - `scripts/build-retroplayer` (`alsa-lib-devel` + `pkg-config` pour `cpal`,
+    `cargo build --release --locked`) → `/out/retroplayer`. **`assets/` est
+    obligatoire** : l'icône est embarquée par `include_bytes!`.
+  - l'image finale ne contient que `/usr/bin/retroplayer` et
+    `/usr/lib64/libretrozxtune.so` ; la chaîne Rust/C++ n'est pas publiée.
+- Le workflow pousse `latest` et logge le digest dans la sortie ; Gablue épingle
+  `ghcr.io/elgabo86/retroplayer:latest@sha256:<digest>` dans son
+  `Containerfile-gablue` (bump hebdo par `bump-image-digests.yml` dans Gablue).
+  Le paquet GHCR doit rester **public** (sinon les builds Gablue ne peuvent pas
+  tirer l'image sans login préalable).
+- `libzxtune.rs` charge le `.so` par `dlopen` (`RETROPLAYER_ZXTUNE_LIB`,
+  `~/.cache/retroplayer/bin`, voisins du binaire, `/usr/lib64`…). En local :
+  copier la lib compilée dans `~/.cache/retroplayer/bin/libretrozxtune.so` ou
+  pointer `RETROPLAYER_ZXTUNE_LIB`.
+- Décodeur de secours : `vgmstream-cli`, fourni par l'image Gablue
+  (`files/scripts/build-vgmstream` là-bas) et trouvé par PATH ; ce dépôt ne le
+  compile pas.
+- `.desktop` et icônes : dans Gablue (`files/system/all/usr/share/applications/retroplayer.desktop`
+  avec `StartupWMClass=retroplayer`, `.../icons/hicolor/scalable/apps/retroplayer.svg`).
+  L'app_id Wayland est fixé dans `main.rs` (`ViewportBuilder::with_app_id`) : sans
+  lui KWin ne rattache pas la fenêtre au `.desktop` et affiche l'icône générique.
+- Icône : `assets/make-icon.py` (PIL, supersampling 4×) écrit `assets/icon.rgba`
+  (128×128, embarquée), `assets/icon-512.png` et `assets/icon.svg` ; la copie
+  installée dans l'image Gablue
+  (`files/system/all/usr/share/icons/hicolor/scalable/apps/retroplayer.svg`)
+  vit dans le dépôt Gablue et doit être recopiée après toute retouche.
+
+## Layout
+
+- `crates/core` — bibliothèque : base SQLite (`db`), scraping joshw.info (`joshw`),
+  téléchargement/extraction 7z + `.m3u` (`archive`, `m3u`), pont FFI zxtune
+  (`libzxtune`), décodage (`decode`), lecteur (`player`), boucle (`loopdetect`,
+  `psf`, `genh`), export MP3/FLAC + tags (`convert`), divers (`util`, `model`,
+  `vgmstream`).
+- `crates/gui` — binaire `retroplayer`, egui/eframe **Wayland natif** (`eframe`
+  avec la seule fonctionnalité `wayland` : la règle de la maison interdit X11, et
+  un client XWayland n'est qu'un `WM_CLASS` pour KWin). Une seule fenêtre, un
+  seul fichier `main.rs`.
+- `zxtune-lib/` — sources du shim (`shim.cpp`, `Makefile`) copiées dans l'arbre
+  zxtune par `scripts/build-zxtune-lib` ; la lib compilée se pose sur le poste en
+  `~/.cache/retroplayer/bin/libretrozxtune.so` (ou via
+  `RETROPLAYER_ZXTUNE_LIB`), l'image OCI la fournit en `/usr/lib64/`.
+- `scripts/` — `build-zxtune-lib` et `build-retroplayer`, utilisés par
+  `Containerfile` ; `Containerfile` + `.github/workflows/build.yml` publient
+  l'image OCI.
+
+## Interface (ce que l'utilisateur voit)
+
+- Deux vues : **Catalogue** (toute la base joshw.info) et **Téléchargés**
+  (archives déjà extraites, supprimables). Recherche multi-mots, filtre par
+  console, tri nom / console / date.
+- Double-clic sur une archive → téléchargement, extraction, liste des pistes.
+  Clic sur une piste → décodage puis lecture.
+- Lecteur : lecture/pause, position (seek), volume, boucle, piste précédente /
+  suivante, état du titre et de la boucle retenue.
+- **Boucle** : **ON par défaut** (demande user, 30/12/2026 ; elle était OFF
+  depuis le 19/11). Fenêtre par défaut =
+  A/B enregistrée en base → boucle du format (VGM, GENH) → période détectée
+  dans le rendu (PSF, SPC, séries sans info) → longueur du `.m3u` recalée →
+  fichier entier. Pour un module zxtune sans A/B (`natural`), la lecture
+  bouclée laisse le moteur tourner en continu (`LiveStream` : le driver émulé
+  boucle seul, position enroulée modulo la fenêtre pour l'UI, seek par
+  `SetPosition`) ; le PCM fini reste pour les A/B, vgmstream et l'export. Le
+  mode est global (piste suivante incluse). Une piste se termine **net**, sans
+  fondu de sortie (demande user, 20/11) ; la couture d'un A/B PCM a un fondu
+  croisé de 2 ms (voir plus bas).
+- **A/B** : deux bords réglables à la souris, mémorisés par piste dans `loops`
+  (`db.set_loop_window`) ; le bouton « piste entière » efface la ligne pour que
+  le morceau complet redevienne accessible.
+- **Barre de progression** : axe = piste entière (ou sa durée réelle), fenêtre
+  de boucle surlignée ; le curseur revient au **début de la boucle** (pas à 0)
+  à chaque tour et le libellé indique le numéro de tour. Le clic sur la barre
+  seek en absolu (intro incluse).
+- Export : dossier cible (dossier Musique XDG + `RetroPlayer`), MP3 (VBR
+  `-q:a 0` ou CBR 320) ou FLAC via ffmpeg, tagué titre / compositeur / album.
+  Deux boutons : **piste** (rendu complet) et **boucle** (fenêtre active
+  détectée/format/A/B, suffixe ` (boucle)` dans le fichier) pour un fichier qui
+  se répète proprement.
+
+## Build / test
+
+```
+./build.sh                      # dev local : génère .build/alsa/alsa.pc (en-têtes de brew) puis cargo build --release
+cargo test -p retroplayer-core  # loopdetect, m3u, liens et noms joshw, décodage
+./check.sh                      # tests des deux crates, doit finir par OK
+cargo run -p retroplayer-core --example loopcheck -- /chemin/piste.psf   # fenêtre + tours
+cargo run -p retroplayer-core --example probe -- /chemin/piste.spc        # durée sans rendu
+cargo run -p retroplayer-core --example inspect -- /chemin/fichier.vgz
+cargo run -p retroplayer-core --example scancheck -- <id>                 # pistes vues dans une archive
+./run.sh
+```
+
+Image OCI locale : `buildah build --file Containerfile --format docker --tag retroplayer-image .`
+(le build CI fait la même chose puis pousse `ghcr.io/elgabo86/retroplayer:latest`).
+Dans l'image Gablue, le build ne passe pas par `build.sh` : le `Containerfile`
+de Gablue copie `/usr/bin/retroplayer` et `/usr/lib64/libretrozxtune.so` depuis
+l'image OCI épinglée (le bricolage `alsa.pc` ne sert qu'à Kinoite local, où les
+en-têtes manquent).
+Vérification headless préférée à la GUI : `loopcheck` imprime la fenêtre détectée
+et le nombre de tours en quelques centaines de ms.
+
+## Règles et pièges (vécu)
+
+- `cpal` exige les en-têtes ALSA absents de Kinoite : headers de brew + `libasound.so.2`
+  du système lié via un `alsa.pc` généré. Ne pas remplacer par la libasound de brew
+  (les plugins PipeWire sont ceux du système).
+- **Shim zxtune** : les formats multitrack (GBS) exigent le sous-chemin `#N`
+  même pour la piste 1, tandis que les monomodules (SPC/PSF/USF) refusent `#1` ;
+  `libzxtune::Module::open` essaie donc le chemin simple puis `#1` pour
+  `subsong == 1`. Les fichiers additionnels (`_lib` des USF/PSF) sont résolus
+  par le shim depuis le dossier du module (`Module::AdditionalFiles` +
+  `DirFiles`) : sans ça « Failed to resolve additional files ». `looped=1` =
+  moteur infini sans fondu de fin ; `zx_player_render` rend des trames stéréo
+  16 bits et un retour 0 ne tue pas le thread producteur (il attend un seek).
+- Compteurs VGM en échantillons 44,1 kHz à partir de la v1.50 ; en ticks avant.
+- L'API egui 0.37 est centrée `Ui` : `App::ui(&mut self, ui, frame)`, `Panel::top(..).show(ui, ..)`,
+  `CentralPanel::show(ui, ..)`.
+- Le dossier `folder` de la base est la source de l'URL (`a`…`z`, `0-9`, `zzz_*`) ;
+  recalculer la première lettre casse les entrées `zzz_*` (bug de la version Go).
+- **Mise à jour du catalogue : un dossier raté cachait des jeux entiers.** `joshw::update`
+  lançait un thread par site (24 requêtes d'un coup, timeout 15 s) et avalait tout
+  `Err` (`if let Ok(…)`) : un passage laissait des **sites entiers** absents (GBS, SMD,
+  Wii…) et des dossiers tronqués, sans un mot — « il ne trouve pas Yoshi's Island sur
+  SNES » (vécu 24/11 : base à 25 329 lignes au lieu de 39 646, dossier `spc/s` à 87
+  entrées sur 410). Règles : un **404** est un dossier absent du site (tous n'ont pas
+  `zzz_prototypes`) → `Ok("")`, pas un raté ; toute autre erreur **remet le dossier en
+  fin de file** (5 tentatives, pause croissante, 4 requêtes à la fois — l'IPv6 de
+  joshw.info est injoignable d'ici, `ureq` sort parfois « Network is unreachable »,
+  constaté 24/11) ; `UpdateReport` porte `inserted` **et** `failed`, l'UI affiche
+  « N dossiers non récupérés, relancer la mise à jour » et les URL partent sur stderr.
+  Mesure après correction : 0 raté sur 696 dossiers, 128 s. L'update est **additif**
+  (`INSERT OR IGNORE`, rien n'est supprimé) : le relancer ne coûte que le réseau.
+- Cache : `~/.cache/retroplayer/{retroplayer.db,archives/<id>,bin}` — compatible avec la
+  base de l'ancienne version (mêmes tables `files`). Les échantillons décodés ne vont
+  pas sur le disque : cache mémoire (`RETROPLAYER_RAM_MB`, 1024 Mo par défaut).
+- `archives/<id>/.complete` contient `CACHE_VERSION` : l'incrémenter quand l'analyse des
+  pistes change, sinon les caches existants gardent un index périmé **sans retélécharger**
+  (vécu 19/11 : titres « Title Theme,0:01:55.087 » figés dans la base).
+- Un dossier `archives/<id>` sans `.complete` **n'est plus supprimé** : une analyse de
+  pistes qui échoue (aucune piste reconnue) laissait le dossier sans marque, et la
+  tentative suivante effaçait des centaines de Mo déjà extraits avant de les
+  re-télécharger (vécu 21/11, Super Mario Galaxy : 732 Mo). L'extraction 7z réécrit
+  par-dessus, elle est idempotente. Conséquence : `CACHE_VERSION` doit être incrémenté
+  dès que `scan` change (passé à `5` quand `walk` a accepté les formats vgmstream).
+- **Index des `.m3u` : vérifier la base avant de s'y fier.** Les sets GBS écrivent
+  `0,1,…,N-1` (le premier morceau porte l'index 0) alors que zxtune compte à partir
+  de 1 (`#0` est invalide) : sans décalage, chaque piste jouait le morceau
+  *précédent* — titre, durée et boucle tombaient sur un autre morceau (vécu 21/11,
+  Wario Land GB : « Title » jouait un thème de niveau). `m3u::parse` décale tout de
+  +1 dès qu'une ligne porte l'index 0 (NSF, indexés à 1, ne bougent pas ; `$00`
+  hexa est déjà converti en 1). Une réindexation vide les fenêtres A/B de l'entrée
+  (`loops`) : elles désigneraient un autre morceau.
+- **Durée `.m3u` = arrondi à la seconde, donc trop courte.** Boucler dessus perd un
+  bout à chaque tour (vécu 21/11, Kirby's Adventure NES « Vegetable Valley » : 38 s
+  annoncés, boucle réelle **38,318 s** — mesuré sur l'enveloppe, pic net, et le
+  signal n'est *pas* reproductible à l'échantillon, seul le RMS l'est). Le rendu
+  contient plusieurs tours : `loopdetect::refine_announced` cherche la meilleure
+  médiane de corrélation à ±0,8 s (enveloppe 5 ms, fenêtres 6 s, toutes les
+  positions) et n'accepte que ≥ 0,90. Sous ce seuil seulement, `detect` peut
+  proposer une période dans ±10 % de la durée annoncée. Sonde : 300–400 ms par piste
+  (mise en cache mémoire).
+- Durées `.m3u` : `88` (s), `M:SS`, `M:SS.mmm`, `H:MM:SS` — `parse_len` accepte les quatre
+  et traite `0:00:00` comme une valeur valide (champ de boucle vide) ; filtrer les zéros à
+  l'usage, pas au parsing.
+- Durées manquantes (PSF/XA, sets sans `.m3u`) : `decode::probe` ouvre le module
+  via libzxtune et lit durée, tags et `LoopDuration` sans rendre (~15 ms/piste,
+  aucun sous-processus ni `stdbuf`).
+- Fondu PSF : zxtune l'applique seulement en lecture unique ; en mode boucle
+  (`looped=1`) le moteur ne s'arrête pas et ne fadera jamais. `decode_lib` rend
+  donc toujours sans fondu final (mesuré sur USF « Title Theme » : RMS des
+  15 dernières secondes constant, aucun fade) ; plus de copie cachée
+  `.[stem].__nofade.psf`. Les tags `length`/`fade` restent lus par `probe`
+  (repli d'affichage) et `is_n64_usf` exclut les sets N64 de la détection.
+  Ne pas couper au début du `fade` : il ampute 8 s de musique (vécu Ape Escape
+  19/11).
+- **SPC : le tag ID666 n'est PAS la période de boucle.** Le champ 0xA9
+  (« FadeTimeSec » / « seconds until loop ») est la durée avant fondu, pas la
+  période musicale : Kamek's Theme annonce 21 s + 9 s de fondu (30 s rendus)
+  pour une période réelle de **8,548 s** (corrélation enveloppe 0,96 ; détectée
+  start 8,0 s, period 8,548 s, 3 tours) ; Yoshi's Island annonce 148 s pour
+  **29,462 s**. Boucler sur ID666 coupait en plein motif → `spc.rs` supprimé ;
+  la période se détecte dans le rendu (`loopdetect`) et la boucle live naturelle
+  garde le moteur SPC en marche. Pas de champ équivalent ailleurs : NSF/GBS/HES/
+  SID bouclent par leur driver, PSF/USF donnent `length`/`fade`, VGM et GENH
+  leur en-tête.
+- `tracks.loop` / `tracks.loop_start` : `NULL` = jamais mesuré, `0` = mesuré sans
+  boucle distincte, `> 0` = fenêtre. C'est ce qui évite de relancer la sonde à chaque
+  ouverture. `PRAGMA user_version` invalide les mesures d'une version précédente
+  (v2 : fenêtres PSF fausses ; v3 : boucle `.spc` non lue ; v4 : blanc de tête
+  du rendu retiré ; v5 : lib zxtune en process, boucles SPC/USF et rendu sans
+  fondu → `UPDATE tracks SET loop = NULL, loop_start = NULL`).
+- **Fenêtre A/B en base : toujours la valider.** Une ligne `loops` périmée masque la
+  boucle du format : constaté le 21/11, rendu PSF de 269 s et ligne `(0, 362 s)` en
+  base → la boucle zxtune (20 → 192,6 s) n'était **jamais** jouée, l'intro et le
+  silence après la boucle revenaient à chaque tour (« la boucle ne se fait pas alors
+  que zxtune y arrivait »). Rejet si la fin dépasse `decoded.total`, ou si la
+  fenêtre englobe la boucle détectée ; une A/B *intérieure* à la boucle reste
+  valable.
+- Boucle activable à tout moment, y compris après la fin du morceau : rodio a
+  consommé la source, donc `Player` garde les PCM et `queue_from()` réinjecte une
+  `LoopSource` (même chose pour seek/lecture après la fin). `LoopSource::next`
+  enroule **avant** le test de fin de buffer : en mode boucle, la source ne rend
+  jamais `None`. Pour un module zxtune sans A/B (`natural`), `set_looping(true)`
+  démarre le `LiveStream` ; `set_looping(false)` et `set_window()` rebasculent
+  sur le PCM à la position courante (l'A/B explicite reste un choix utilisateur).
+- En boucle, l'UI affiche la **durée du cycle** (la fenêtre) ou, à défaut, la durée
+  de la piste : zxtune rend 3 min fixes pour un NSF de 1:55, et la barre suit le cycle
+  pour que le curseur warp au point de reprise. Le libellé rappelle la durée totale de
+  la piste quand le rendu contient plusieurs tours.
+- Piste entière : un A/B « appliquer » est écrit dans `loops` et revient **à chaque
+  lecture** de la piste ; sans le bouton « piste entière » (qui supprime la ligne
+  `loops`), le morceau complet n'est plus accessible (demande user, 21/11).
+- Cache audio **en mémoire seulement** (`decode.rs`) : libzxtune rend directement
+  en RAM ; seul vgmstream écrit un WAV temporaire dans `/dev/shm` aussitôt relu
+  puis supprimé (fichier *et* dossier). Les échantillons restent en RAM pour les
+  relectures — LRU plafonné à 1024 Mo de PCM (`RETROPLAYER_RAM_MB`), analyse de
+  boucle comprise dans l'entrée. Aucun WAV ne persiste : l'ancien cache disque
+  montait à 1,7 Go pour 47 pistes (vécu 20/11) pour un gain nul. Supprimer une
+  archive vide le cache mémoire (`decode::clear_ram_cache`).
+- **La liste des pistes et le décodeur doivent accepter les mêmes extensions** :
+  `walk` prend `is_audio(...) || vgmstream::handles(...)` (plus les fichiers non
+  vides), sinon une archive dont tout l'audio passe par vgmstream apparaît **vide**
+  (« aucune piste reconnue »). Vécu 21/11 : Super Mario Galaxy = 74 `.ast` +
+  105 `.bms` de séquence, zéro piste — `.ast` manquait dans `vgmstream::EXTENSIONS`
+  et dans `AUDIO_EXTS`. Les `.txtp` de 0 octet (marqueurs de canaux d'un rip
+  multi-piste) sont ignorés ; les `.bms` Nintendo ne sont lus par **aucun** des deux
+  décodeurs (zxtune sort en erreur) → ne pas les ajouter à `AUDIO_EXTS`.
+  Diagnostic : `cargo run --release -p retroplayer-core --example scancheck -- <id>`.
+- Formats que zxtune ne lit pas (`.txtp`, `.fsb`, `.bfstm`, `.btsnd`, `.hca`, `.at3`,
+  `.at9`, `.xma`…) : repli sur `vgmstream-cli` (`vgmstream.rs`) — métadonnées `-I`
+  (durée, points de boucle du format), décodage `-l 1 -f 0` (un tour, sans fondu),
+  sous-piste `-s N`. `.vag` et `.mp3` restent à zxtune (reconnus, mesuré sur un set PS3
+  `psf3.joshw.info`). Si vgmstream échoue (codec absent, conteneur exotique), `decode`
+  **retombe sur zxtune** au lieu d'afficher une erreur.
+- `loopingInfo` de `-I` est un sous-objet `{"start":N,"end":M}` (pas `loopStart`) : le
+  lire à part, sinon la boucle du fichier est perdue (vécu 20/11, `.btsnd` Wii U).
+- `vgmstream-cli` est un runtime fourni par l'image Gablue (compilé dans
+  `files/scripts/build-vgmstream` côté Gablue, version r2168 épinglée + sha256,
+  `USE_VORBIS`/`USE_MPEG` obligatoires, `USE_FFMPEG=OFF` pour le soname) : ce
+  dépôt ne l'embarque pas, il le cherche par PATH ou `$VGMSTREAM`.
+- PSF : `length` n'est **pas** la période de boucle, c'est N tours de la séquence
+  (`loopdetect` : autocorrélation de l'enveloppe RMS, candidats `total/N`, affinage
+  audio). Boucler sur `length` rejouait la même partie deux fois (vécu 20/11, Ape
+  Escape « Dark Ruins » : 6:02 = 2 × 3:00.73). Résultat dans l'entrée du cache
+  mémoire (`Decoded`), comme la boucle.
+- Le premier tour peut être précédé d'un silence que les tours suivants n'ont pas
+  (zxtune rejoue à partir du point de boucle) : `leading_silence()` démarre la boucle
+  après lui, sinon on entend un blanc à chaque tour (vécu 20/11, « Stage Select » :
+  218 ms). Une fenêtre « piste entière » en base (`loops`) cède à la période détectée :
+  ce n'est pas un choix A/B.
+- Une intro **non silencieuse** est sautée seulement si la transition est franche
+  (`find_start` : 8 s de contenu répété après 8 s qui ne le sont pas) — vécu
+  « Western Land » : intro 52 s puis boucle de 64 s, pour un `length` de 163 s (2,55
+  tours, donc pas de « nombre entier de tours » à chercher). Un rendu qui varie à
+  l'échantillon près (état de réverbération) ne donne aucune frontière fiable : on ne
+  coupe rien.
+- Période : `refine` garde le **maximum** de 4 fenêtres d'1 s (2 moitiés du rendu),
+  pas la moyenne — mesuré 20/11 sur « Stage Select » : moyenne 0,43 partout (pic noyé
+  par la réverbération, détection perdue), maximum 0,96. Le prix est qu'une coïncidence
+  peut faire gagner quelques ms. D'où l'étape suivante.
+- Recalage de couture (`detect` étape 5) : la période globale reste à quelques ms près,
+  donc on recale la **fin** de boucle sur le début en corrélant une fenêtre courte
+  (0,25 s) sur ±30 ms — court exprès, sinon la réverbération noie la comparaison.
+  Mesuré : « Stage Select » passe de 5,9000 s (période de la grille) à 5,8835 s, ce que
+  confirme une corrélation à 2 s sur le rendu (±0,1 ms).
+- Le score d'un décalage est la **fraction** des positions où le contenu se répète
+  (enveloppe RMS, fenêtres 2 s, balayage à 50 ms — une grille de 0,25 s rate le pic
+  d'une période courte, vécu « Stage Select »). Un décalage qui revient des dizaines
+  de fois (`total / P > 8`) est un motif, pas la boucle, et est écarté. L'analyse est
+  refaite à chaque décodage (elle vit dans l'entrée du cache mémoire) : pas de fichier
+  annexe à versionner.
+- **Boucle des USF/miniusf N64 : naturelle par le moteur live.** Le `[TAG]`
+  y donne `length`/`fade` (repli d'affichage de la sonde), mais la période ne se
+  détecte pas de façon fiable dans le rendu (corrélation max 0,28 sur « World
+  Map ») → `psf::is_n64_usf` exclut ces formats de la branche de détection et
+  `decode` retourne `window = None` ; en boucle, le `LiveStream` laisse le driver
+  N64 boucler seul (mesuré sur « Title Theme » : le flux dépasse `Duration=145 s`,
+  période musicale ~66,8 s). Plus de limite d'écriture WAV cherchable : le shim
+  rend en mémoire. Même chose pour un SPC sans `.m3u` : aucune longueur déclarée,
+  mais le moteur boucle naturellement.
+- **Blanc numérique de tête de rendu : retiré du PCM** (vécu 21/11 sur FF8
+  « Force Your Way », 36 ms ; étendu le 26/11). zxtune écrit **des zéros exacts**
+  au début de chaque rendu — la montée en régime de son moteur : mesuré 74,94 ms
+  à l'identique sur les USF N64 (Banjo-Tooie) et 28 à 39 ms sur les PSF (FF8).
+  `decode_lib` le retire du PCM (`head_zeros`, zéros exacts seulement, cap
+  200 ms) et décale d'autant les durées et fenêtres **absolues** (en-tête VGM,
+  longueur `.m3u`) avec `shift_window` : sans ça la boucle désignerait un autre
+  instant. `head_silence`/`LoopSource.head` restent un filet pour le PCM
+  vgmstream, **rendus en échantillons entrelacés, pas en trames** — tout `pos`
+  de `LoopSource` est un index d'échantillon. Version trames = index impair dès
+  que la tête compte un nombre impair de trames (mesuré 1661 trames sur FF8) →
+  **canaux inversés** : « une fois ça joue plus à gauche, une fois plus à
+  droite » (vécu 21/11). Test : `le_blanc_de_tete_ne_decale_pas_les_canaux`,
+  plus `blanc_numerique_de_tete_retire` (rognage + décalage de fenêtre). Les
+  fenêtres mesurées en base sont oubliées (`user_version` 5).
+- **Blanc de tête/queue d'un fichier audio courant : retiré du PCM**
+  (`decode::trim_edge_silence`, demande user 21/11). Un `.wav`/`.mp3`/`.flac`/`.ogg`
+  peut commencer par une ou deux secondes de blanc ; seuil 1e-4 (le bruit de fond
+  d'un mp3 n'est pas du blanc), cap 10 s de chaque côté, rien si le reste ferait
+  moins d'une seconde. **Réservé à `util::is_common_audio`** : sur un chiptune, les
+  points de boucle et la durée du `.m3u` sont absolus et ne survivraient pas au
+  décalage.
+- **Pas** de fondu de sortie : une piste se termine net (demande utilisateur, 20/11).
+  Ne pas réintroduire de `fade` de sortie dans `LoopSource`.
+- Fondu croisé de couture en boucle : **2 ms**, rampe en cosinus (`LoopSource.xfade`).
+  Plus long (10 ms) = on mélange la fin de phrase et l'attaque suivante → flam audible
+  (« quelques ms de décalage », vécu 20/11) ; plus court = la marche de la couture
+  s'entend comme un clic (vécu 20/11, « mini coupe » sans fondu).
+- Export : `convert::export` passe par `decode` (libzxtune, une passe sans
+  fondu) puis `export_pcm`/`ffmpeg` (stdin f32le, `libmp3lame -q:a 0` ou
+  `-b:a 320k`, `flac -compression_level 8`), tags écrits avec `lofty`. Plus de
+  backend MP3/FLAC de zxtune ni de fichier temporaire pour les virgules : le nom
+  final est sanitizé et ffmpeg écrit directement la cible (déduplication
+  `… (2).mp3` sur le nom final).
+- Dossier d'export = dossier Musique XDG (`util::music_dir`) : `xdg-user-dir
+  MUSIC`, puis `XDG_MUSIC_DIR` de `user-dirs.dirs`, puis `$HOME/Musique`. Ne jamais
+  coder un nom en dur : sur ce poste c'est `~/Musique`, **sans « s »** (vécu 21/11).
+  Sous-dossier `RetroPlayer`.
+- egui 0.37 : `weak_text_alpha` vaut 0,6 par défaut, illisible sur les libellés
+  11,5 px en thème sombre → passé à 0,78 dans `style()` (constaté 19/11, à
+  revérifier à la prochaine version).
+
+## État
+
+Fait : base + recherche (par nom/console/année/tags), tri (nom, console, date),
+filtre par console, mise à jour joshw.info, téléchargement/extraction avec cache
+listé et supprimable (vue « Téléchargés »), pistes `.m3u`, lecture
+(pause/seek/position/volume), décodage/probe par `libretrozxtune.so` en process,
+boucle naturelle live (SPC/PSF/USF/NSF/GBS…) + A/B en base, boucle ON par défaut,
+barre de progression par piste avec fenêtre surlignée, détection de période dans
+le rendu, cache audio en RAM, export MP3/FLAC taggé par ffmpeg (piste entière ou
+boucle active), repli `vgmstream-cli`, icône, publication OCI
+`ghcr.io/elgabo86/retroplayer`.
+
+À faire : export « intro + N boucles + fondu », lecture des `.psf2`/`.ss2` non
+couverts, message clair dans l'UI quand `libretrozxtune.so` est absente (la
+lecture retombe déjà sur vgmstream/PCM si possible).
