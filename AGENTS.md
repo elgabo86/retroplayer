@@ -101,7 +101,10 @@ bas.
   tri nom / console / date, bouton « Mettre à jour ».
 - Liste de gauche : lignes dessinées (pastille de console colorée stable par
   console, point vert si l'archive est en cache), sélection = barre d'accent ;
-  double-clic → téléchargement, extraction, liste des pistes.
+  double-clic → téléchargement, extraction, liste des pistes. Dans la vue
+  **Téléchargés**, ouvrir une archive ne bascule **pas** sur Catalogue : la
+  vue courante reste, seule la colonne centrale change (vécu 30/12 : « ça me
+  ramène dans le catalogue »).
 - Colonne centrale : en-tête de l'archive dont les pistes sont affichées
   (`tracks_entry`, pas la sélection de gauche), compositeur/album/tags,
   mini-égaliseur animé sur la piste en lecture, et **spinner + ligne ambrée**

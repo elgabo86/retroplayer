@@ -1127,9 +1127,13 @@ impl App {
             });
         self.pending_delete = pending;
         if let Some(i) = open {
+            // ouvrir une archive depuis « Téléchargés » ne bascule pas sur le
+            // catalogue : on reste dans la vue courante, la liste des pistes
+            // s'affiche au centre (vécu 30/12 : « ça me ramène dans le catalogue »)
             self.selected = Some(i);
-            self.view = View::Catalogue;
-            self.scroll_to_selected = true;
+            if self.view == View::Catalogue {
+                self.scroll_to_selected = true;
+            }
             self.open_archive(i);
         }
         if let Some(id) = delete {
