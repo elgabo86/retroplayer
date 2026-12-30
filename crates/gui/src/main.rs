@@ -923,17 +923,25 @@ impl App {
         let mut slices = if use_auto {
             self.pad_auto_slices.clone()
         } else if let Some(bpm) = eff_bpm {
-            // grille calée sur les temps : la durée d'une tranche est un
-            // nombre entier de temps (le tempo faux décalait toutes les
-            // coupes — vécu Yoshi SNES 30/12)
+            // grille calée sur les mesures (4 temps) quand la boucle en compte
+            // plusieurs, sinon sur les temps : les coupes tombent sur les
+            // mesures au lieu de traverser les phrases (vécu Underground :
+            // 18 mesures à 97,66 BPM ; le tempo faux décalait toutes les coupes)
             let beat = 60.0 / bpm;
             let beats_total = len / beat;
             if beats_total >= 1.0 {
-                let mut unit = ((beats_total / parts as f64).round() as usize).max(1);
-                while (beats_total / unit as f64).ceil() as usize > 96 {
-                    unit += 1;
+                let bars_total = beats_total / 4.0;
+                let step = if bars_total >= 0.75 && bars_total / parts as f64 >= 0.75 {
+                    let bars_per = ((bars_total / parts as f64).round() as usize).max(1);
+                    bars_per as f64 * 4.0 * beat
+                } else {
+                    let beats_per = ((beats_total / parts as f64).round() as usize).max(1);
+                    beats_per as f64 * beat
+                };
+                let mut step = step;
+                while (len / step).ceil() as usize > 128 {
+                    step *= 2.0;
                 }
-                let step = unit as f64 * beat;
                 let mut v = Vec::new();
                 let mut t = base.start;
                 while t < base.end - 0.001 {

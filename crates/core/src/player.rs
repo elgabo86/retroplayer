@@ -118,29 +118,41 @@ impl Iterator for LoopSource {
                 self.pos = self.wrap_to();
             }
             // fondu croisé de fin de tour : on mélange la fin du tour avec le
-            // début du suivant, puis on reprend après la partie déjà fondue
+            // début du suivant (tranche de pad programmée ou début du tour),
+            // puis on reprend après la partie déjà fondue. La file de pads est
+            // consultée ici aussi : avec un fondu actif, c'est ce chemin qui
+            // coupe la tranche, pas le `pos >= end` ci-dessus (vécu 30/12 :
+            // « clique sur le 2e pad, joue toujours le 1er »).
             let xfade = self
                 .xfade
                 .min((end.saturating_sub(start)) / 4)
                 .min(end.saturating_sub(start).saturating_sub(1));
             if end > start + 2 && xfade > 0 && self.pos >= end - xfade {
                 let k = self.pos - (end - xfade);
+                let pending = self.peek_next_window();
+                let (tstart, tend) = pending
+                    .map(|(s, e)| (s as usize, e as usize))
+                    .unwrap_or((start, end));
+                let xf = xfade
+                    .min((tend.saturating_sub(tstart)) / 4)
+                    .min(tend.saturating_sub(tstart).saturating_sub(1))
+                    .max(1);
                 // rampe en cosinus : pente nulle aux deux bouts, donc pas de
                 // marche résiduelle à l'entrée ni à la sortie du fondu
-                let g = 0.5 - 0.5 * (std::f32::consts::PI * k as f32 / xfade as f32).cos();
+                let g = 0.5 - 0.5 * (std::f32::consts::PI * k as f32 / xf as f32).cos();
                 let tail = self.data[self.pos];
-                let debut = self.audible_start(start, end);
-                let first = self.data[(debut + k).min(self.data.len() - 1)];
+                let debut = self.audible_start(tstart, tend);
+                let first = self.data[(debut + k).min(tend.saturating_sub(1))];
                 self.pos += 1;
                 if self.pos >= end {
-                    // bascule de pad à la couture : on démarre le segment
-                    // suivant à son début, sans rejouer le fondu
-                    self.pos = if self.swap_pending() {
-                        self.wrap_to()
+                    self.shared.turns.fetch_add(1, Ordering::Relaxed);
+                    if let Some(win) = self.take_next_window() {
+                        // la tranche suivante a déjà ses `xf` premiers
+                        // échantillons dans le fondu : on reprend après
+                        self.pos = self.apply_next_window(win, xf);
                     } else {
-                        self.shared.turns.fetch_add(1, Ordering::Relaxed);
-                        (debut + xfade).min(end)
-                    };
+                        self.pos = (debut + xf).min(end.saturating_sub(1));
+                    }
                 }
                 self.shared.pos.store(self.pos as u64, Ordering::Relaxed);
                 return Some(tail * (1.0 - g) + first * g);
@@ -224,46 +236,71 @@ impl LoopSource {
 
 /// Fenêtre suivante programmée pendant la boucle courante (pads live).
 impl LoopSource {
-    fn swap_pending(&self) -> bool {
+    /// Prochaine fenêtre sans la consommer : `next_start/next_end` (bascule
+    /// simple) ou la tête de la file de pads.
+    fn peek_next_window(&self) -> Option<(u64, u64)> {
         let ns = self.shared.next_start.load(Ordering::Relaxed);
         let ne = self.shared.next_end.load(Ordering::Relaxed);
-        ne > ns
+        if ne > ns && ne as usize <= self.data.len() {
+            return Some((ns, ne));
+        }
+        if let Ok(q) = self.shared.pad_queue.lock() {
+            for &(s, e) in q.iter() {
+                if e > s && e as usize <= self.data.len() {
+                    return Some((s, e));
+                }
+            }
+        }
+        None
+    }
+
+    /// Consomme la prochaine fenêtre programmée (bascule simple ou file de
+    /// pads, FIFO).
+    fn take_next_window(&mut self) -> Option<(u64, u64)> {
+        let ns = self.shared.next_start.load(Ordering::Relaxed);
+        let ne = self.shared.next_end.load(Ordering::Relaxed);
+        if ne > ns && ne as usize <= self.data.len() {
+            self.shared.next_start.store(0, Ordering::Relaxed);
+            self.shared.next_end.store(0, Ordering::Relaxed);
+            return Some((ns, ne));
+        }
+        if let Ok(mut q) = self.shared.pad_queue.lock() {
+            while let Some((s, e)) = q.pop_front() {
+                if e > s && e as usize <= self.data.len() {
+                    return Some((s, e));
+                }
+            }
+        }
+        None
+    }
+
+    /// Applique une fenêtre suivante et renvoie la position de reprise, en
+    /// sautant `skip` échantillons déjà entendus (fin du fondu de couture).
+    fn apply_next_window(&mut self, (ns, ne): (u64, u64), skip: usize) -> usize {
+        self.shared.loop_start.store(ns, Ordering::Relaxed);
+        self.shared.loop_end.store(ne, Ordering::Relaxed);
+        let start = ns as usize;
+        let end = (ne as usize).min(self.data.len());
+        let debut = self.audible_start(start, end);
+        let skip = skip.min(end.saturating_sub(debut).saturating_sub(1));
+        let pos = (debut + skip).min(end.saturating_sub(1));
+        self.shared.pos.store(pos as u64, Ordering::Relaxed);
+        pos
     }
 
     /// Position de reprise à la couture : la fenêtre suivante si elle est
     /// programmée, sinon le début de la fenêtre courante. Le changement se fait
     /// ici, dans la source, donc à l'échantillon près.
     fn wrap_to(&mut self) -> usize {
-        let mut ns = self.shared.next_start.load(Ordering::Relaxed);
-        let mut ne = self.shared.next_end.load(Ordering::Relaxed);
         self.shared.turns.fetch_add(1, Ordering::Relaxed);
-        if !(ne > ns && ne as usize <= self.data.len()) {
-            // file de pads : la tranche suivante démarre à la couture, dans
-            // l'ordre des clics (plusieurs pads cliqués d'avance s'enchaînent)
-            if let Ok(mut q) = self.shared.pad_queue.lock() {
-                while let Some((s, e)) = q.pop_front() {
-                    if e > s && e as usize <= self.data.len() {
-                        ns = s;
-                        ne = e;
-                        break;
-                    }
-                }
-            }
-        }
-        if ne > ns && ne as usize <= self.data.len() {
-            self.shared.loop_start.store(ns, Ordering::Relaxed);
-            self.shared.loop_end.store(ne, Ordering::Relaxed);
-            self.shared.next_start.store(0, Ordering::Relaxed);
-            self.shared.next_end.store(0, Ordering::Relaxed);
-            // une bascule de pad vers la première tranche saute aussi le blanc
-            let debut = self.audible_start(ns as usize, ne as usize);
-            self.shared.pos.store(debut as u64, Ordering::Relaxed);
-            debut
+        if let Some(win) = self.take_next_window() {
+            self.apply_next_window(win, 0)
         } else {
-            let start = self.audible_start(
-                self.shared.loop_start.load(Ordering::Relaxed) as usize,
-                self.shared.loop_end.load(Ordering::Relaxed) as usize,
-            );
+            let start = self
+                .audible_start(
+                    self.shared.loop_start.load(Ordering::Relaxed) as usize,
+                    self.shared.loop_end.load(Ordering::Relaxed) as usize,
+                );
             self.shared.pos.store(start as u64, Ordering::Relaxed);
             start
         }
@@ -1824,6 +1861,39 @@ mod tests {
         assert_eq!(suite[299], 1499.0);
         assert!(sh.turns.load(Ordering::Relaxed) >= 3);
         assert_eq!(src.shared.pad_queue.lock().unwrap().len(), 0);
+    }
+
+    /// La file de pads doit être consommée même quand le fondu croisé de
+    /// couture est actif (cas réel : xfade 2 ms) — sinon le 2e pad cliqué
+    /// n'était jamais joué et la première tranche rebouclait (vécu 30/12).
+    #[test]
+    fn file_de_pads_avec_fondu_croise() {
+        let data: Arc<Vec<f32>> = Arc::new((0..4000).map(|i| i as f32).collect());
+        let sh = shared(0, 500);
+        {
+            let mut q = sh.pad_queue.lock().unwrap();
+            q.push_back((1000, 1500));
+        }
+        let mut src = LoopSource {
+            data,
+            channels: 1,
+            rate: 1000,
+            pos: 0,
+            head: 0,
+            shared: sh.clone(),
+            xfade: 10,
+            seam_skip: 0,
+        };
+        for _ in 0..700 {
+            let _ = src.next().expect("boucle");
+        }
+        let w = (
+            sh.loop_start.load(Ordering::Relaxed),
+            sh.loop_end.load(Ordering::Relaxed),
+        );
+        assert_eq!(w, (1000, 1500), "la file de pads n'a pas été consommée");
+        let p = sh.pos.load(Ordering::Relaxed);
+        assert!((1000..1500).contains(&p), "position {p} hors du pad suivant");
     }
 
     /// Le flux live enroule sa position et suit les seeks : la génération

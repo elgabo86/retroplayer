@@ -209,16 +209,17 @@ bas.
   lecture globale reprend si elle jouait). La boucle affichée (sans
   l'avant-boucle, `pad_source_window`) est découpée en tuiles colorées avec
   mini-waveform de chaque tranche : grille **4 / 8 / 16 / 32 / 64** calée sur
-  les temps du BPM (`ensure_pad_slices` : pas = `unit` temps entiers, dernière
-  tranche partielle possible, max 96 tranches) ou **Auto**
-  (`slice::detect_slices` : attaques RMS 10 ms, pics au-dessus du seuil espacés
-  de ≥ 120 ms, jusqu'à 31 tranches). BPM estimé en tâche de fond
-  (`tempo::estimate`, onset centré, balayage 60–220 BPM **sans replier les
-  tempos rapides** : Yoshi SNES « Underground » = 194 BPM et non 97 ; mesure
-  sur la boucle seule, pas l'avant-boucle) ; affiché dans un champ éditable
-  (`bpm_scale`, boutons `/2`, `x2`, `auto`) : corriger le tempo recalcule la
-  grille de découpe. Un clic gauche (ou touche `1-4 / QWER / ASDF / ZXCV` pour
-  les 16 premières) sur un pad :
+  les **mesures** (4 temps) quand la boucle en compte plusieurs, sinon sur les
+  temps (`ensure_pad_slices`, dernière tranche partielle possible, max 128
+  tranches) ou **Auto** (`slice::detect_slices` : attaques RMS 10 ms, pics
+  au-dessus du seuil espacés de ≥ 120 ms, jusqu'à 31 tranches). BPM estimé en
+  tâche de fond (`tempo::estimate`, onset centré, balayage 60–220 puis repli
+  conventionnel dans 60–180 et **calage sur un nombre entier de mesures 4/4**
+  de la boucle : Yoshi SNES « Underground » = 97,66 BPM / 18 mesures, et non
+  96,95 ni 194 ; mesure sur la boucle seule, pas l'avant-boucle) ; affiché dans
+  un champ éditable (`bpm_scale`, boutons `/2`, `x2`, `auto`) : corriger le
+  tempo recalcule la grille de découpe. Un clic gauche (ou touche
+  `1-4 / QWER / ASDF / ZXCV` pour les 16 premières) sur un pad :
   - hors mode pad, `Player::pad_enter` bascule sur le PCM zxtune et démarre la
     tranche cliquée immédiatement (la lecture globale étant en pause en mode
     pad) ; en mode pad actif, le pad cliqué s'enchaîne à la couture suivante ;
@@ -523,6 +524,13 @@ et le nombre de tours en quelques centaines de ms.
   « RetroPlayer » et de « boucle : piste entière » (vécu 30/12). Les dessiner
   avec le painter (`widgets::brand_mark`, `widgets::indicator_dot`) et éviter
   les flèches exotiques dans les libellés (`->`, `A-Z`, `x`).
+- Couture de boucle avec fondu croisé (`LoopSource::next`) : c'est le chemin
+  `pos >= end - xfade` qui atteint la fin de tranche quand `xfade > 0` (2 ms en
+  réel), pas le `pos >= end` du haut. Il doit consulter la **file de pads**
+  (`peek_next_window` pour fondre vers la tranche suivante, `take_next_window`
+  à la couture), sinon la file n'est jamais consommée, le tour de la première
+  tranche reboucle et la GUI croit avoir changé de pad (vécu 30/12 : « clique
+  sur le 2e, joue toujours le 1er »). Test `file_de_pads_avec_fondu_croise`.
 - egui 0.37 : `weak_text_alpha` vaut 0,6 par défaut, illisible sur les libellés
   11,5 px en thème sombre → passé à 0,86 dans `theme::install` (constaté 19/11,
   à revérifier à la prochaine version). Le thème surcharge les deux palettes

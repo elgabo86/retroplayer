@@ -122,10 +122,23 @@ pub fn estimate(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> 
     while out < 60.0 {
         out *= 2.0;
     }
-    // ne pas replier les tempos rapides dans 60–180 : un morceau à 194 BPM
-    // (Yoshi SNES) serait affiché 97 et découpé à contretemps
-    while out > 240.0 {
+    // convention 60–180 BPM : un pouls d'eighth-note à 194 est un tempo de
+    // 97 BPM (Yoshi SNES « Underground » : boucle de 18 mesures 4/4 à 97,66)
+    while out > 180.0 {
         out /= 2.0;
+    }
+    // cale le tempo sur un nombre entier de mesures 4/4 de la boucle : la
+    // valeur brute 96,955 dérivait de 97,657 (intersection du pouls et de la
+    // longueur de boucle), ce qui décalait les coupes sur la durée du morceau
+    let bars = duration * out / 240.0;
+    if bars >= 0.5 {
+        let k = bars.round();
+        if k >= 1.0 && (bars - k).abs() <= (bars * 0.02).max(0.04) {
+            let snapped = k * 240.0 / duration;
+            if (55.0..=185.0).contains(&snapped) {
+                out = snapped;
+            }
+        }
     }
     Some(out)
 }
@@ -154,12 +167,15 @@ mod tests {
         assert!((bpm - 120.0).abs() < 2.0, "bpm estimé {bpm}");
     }
 
-    /// Train de clics à 194 BPM : doit rester 194 (pas replié à 97).
+    /// Pouls rapide (194 BPM) : replié en 97 BPM (convention 60–180), et
+    /// calé sur des mesures entières quand la boucle le permet.
     #[test]
-    fn tempo_rapide_non_replie() {
+    fn tempo_rapide_replie_et_cale_sur_les_mesures() {
         let rate = 44_100u32;
         let period = (60.0 / 194.0 * rate as f64) as usize;
-        let mut pcm = vec![0.0f32; rate as usize * 4];
+        // 8 mesures 4/4 à 194 BPM = 9,897 s
+        let frames = (8.0 * 240.0 / 194.0 * rate as f64) as usize;
+        let mut pcm = vec![0.0f32; frames];
         let mut start = 0usize;
         while start < pcm.len() {
             for i in 0..1500usize {
@@ -172,8 +188,9 @@ mod tests {
             }
             start += period;
         }
-        let bpm = estimate(&pcm, 1, rate, 0.0, 4.0).expect("tempo");
-        assert!((bpm - 194.0).abs() < 3.0, "bpm estimé {bpm}");
+        let dur = frames as f64 / rate as f64;
+        let bpm = estimate(&pcm, 1, rate, 0.0, dur).expect("tempo");
+        assert!((bpm - 97.0).abs() < 2.0, "bpm estimé {bpm}");
     }
 
     #[test]
