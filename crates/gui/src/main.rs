@@ -756,9 +756,28 @@ impl App {
     /// mode pad, la boucle de base découpée.
     fn displayed_axis(&self) -> (f64, f64) {
         if self.pad_active {
-            (self.pad_base.start, self.pad_base.end)
+            (0.0, self.pad_base.end.clamp(0.0, self.pcm_total))
         } else {
             display_axis(self.looping, self.loop_window, self.pcm_total)
+        }
+    }
+
+    /// Fenêtre découpée par le pad : la boucle elle-même (pas l'avant-boucle),
+    /// ou le rendu complet quand la boucle est coupée.
+    fn pad_source_window(&self) -> LoopWindow {
+        if self.looping
+            && self.pcm_total > 0.0
+            && self.loop_window.end > self.loop_window.start + 0.05
+        {
+            LoopWindow {
+                start: self.loop_window.start.clamp(0.0, self.pcm_total),
+                end: self.loop_window.end.clamp(0.0, self.pcm_total),
+            }
+        } else {
+            LoopWindow {
+                start: 0.0,
+                end: self.pcm_total,
+            }
         }
     }
 
@@ -838,8 +857,7 @@ impl App {
         let base = if self.pad_active {
             self.pad_base
         } else {
-            let (a, b) = self.displayed_axis();
-            LoopWindow { start: a, end: b }
+            self.pad_source_window()
         };
         let parts = self.pad_parts.max(1);
         let use_auto = self.pad_auto
@@ -2414,6 +2432,7 @@ impl App {
         let volume = player.volume();
         let turns = player.loop_turns();
         let window = self.loop_window;
+        let shown_window = if self.pad_active { self.pad_base } else { window };
         let (axis_start, axis_end) = self.displayed_axis();
         let axis_len = (axis_end - axis_start).max(0.001);
         let pos_in = (pos - axis_start).clamp(0.0, axis_len);
@@ -2502,8 +2521,8 @@ impl App {
         let mut seek: Option<f64> = None;
         if total > 0.0 {
             let rel = LoopWindow {
-                start: window.start - axis_start,
-                end: window.end - axis_start,
+                start: shown_window.start - axis_start,
+                end: shown_window.end - axis_start,
             };
             let out = timeline(
                 ui,
@@ -2565,8 +2584,8 @@ impl App {
                 .map(|a| !a.done())
                 .unwrap_or(false);
             let rel = LoopWindow {
-                start: window.start - axis_start,
-                end: window.end - axis_start,
+                start: shown_window.start - axis_start,
+                end: shown_window.end - axis_start,
             };
             let out = channel_map(
                 ui,
@@ -3051,16 +3070,16 @@ impl eframe::App for App {
 
 // ---------------------------------------------------------------- helpers
 
-/// Axe temporel affiché. En boucle, la fenêtre de boucle seule : la fin de
-/// boucle tombe au bord droit de la barre et la waveform est celle de la
-/// boucle, pas du rendu complet du fichier (demande user 30/12).
+/// Axe temporel affiché. En boucle : du début de la piste jusqu'à la fin de
+/// la boucle — l'avant-boucle reste visible dans la progression, la fin de
+/// boucle tombe au bord droit de la barre et la waveform s'arrête là (pas de
+/// rendu au-delà de la boucle). Hors boucle, le rendu complet.
 fn display_axis(looping: bool, window: LoopWindow, total: f64) -> (f64, f64) {
     let total = total.max(0.0);
     if looping && total > 0.0 && window.end > window.start + 0.05 {
-        let a = window.start.clamp(0.0, total);
         let b = window.end.clamp(0.0, total);
-        if b > a + 0.05 {
-            return (a, b);
+        if b > 0.05 {
+            return (0.0, b);
         }
     }
     (0.0, total)
@@ -3446,20 +3465,20 @@ mod tests {
         );
     }
 
-    /// En mode boucle, l'axe est la fenêtre de boucle elle-même : la fin de
-    /// boucle tombe au bord droit et la waveform est celle de la boucle, pas
-    /// du rendu complet (vécu FF8/Underground 30/12 : le curseur semblait
-    /// repartir au début et la fin de boucle était au milieu de la barre).
-    /// Hors boucle, l'axe est le rendu complet.
+    /// En mode boucle, l'axe va du début de la piste à la fin de la boucle :
+    /// l'avant-boucle reste visible dans la progression, la fin de boucle
+    /// tombe au bord droit et la waveform ne déborde pas après (vécu FF8 /
+    /// Underground 30/12, puis demande user : « montre la partie avant la
+    /// boucle dans la progression »).
     #[test]
-    fn axe_temporel_est_la_boucle_en_mode_boucle() {
+    fn axe_temporel_montre_l_avant_boucle_jusqu_a_la_fin_de_boucle() {
         let w = LoopWindow { start: 2.0, end: 10.0 };
-        assert_eq!(display_axis(true, w, 30.0), (2.0, 10.0));
+        assert_eq!(display_axis(true, w, 30.0), (0.0, 10.0));
         assert_eq!(display_axis(false, w, 30.0), (0.0, 30.0));
         // fenêtre invalide : repli sur le rendu complet
         let bad = LoopWindow { start: 0.0, end: 0.0 };
         assert_eq!(display_axis(true, bad, 30.0), (0.0, 30.0));
-        // la fenêtre est bornée au rendu
+        // la fin de boucle est bornée au rendu
         let longer = LoopWindow { start: 0.0, end: 42.0 };
         assert_eq!(display_axis(true, longer, 30.0), (0.0, 30.0));
         // la waveform d'une fenêtre ne regarde qu'elle (un pic énorme avant la

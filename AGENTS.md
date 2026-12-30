@@ -155,14 +155,18 @@ bas.
   `SetPosition`) ; le PCM fini reste pour les A/B, vgmstream et l'export. Le
   mode est global (piste suivante incluse). Une piste se termine **net**, sans
   fondu de sortie (demande user, 20/11) ; la couture d'un A/B PCM a un fondu
-  croisé de 2 ms (voir plus bas). **Affichage en boucle** : l'axe temporel est la
-  fenêtre de boucle seule (`display_axis` : `[window.start, window.end]`), la
-  waveform est recalculée sur cette fenêtre (`waveform_range`) et la fin de
-  boucle tombe au bord droit de la barre ; le curseur repart au début de la
-  boucle affichée, pas au milieu d'un rendu complet (vécu 30/12 : FF8 « boucle
-  juste mais visuellement fausse », « elle recommence visuellement au début »).
-  Hors boucle, l'axe reste le rendu complet. Basculer Boucle ou appliquer un A/B
-  relance waveform + plan d'activité + BPM sur le nouvel axe.
+  croisé de 2 ms (voir plus bas). **Affichage en boucle** : l'axe temporel va du
+  début de la piste à la fin de la boucle (`display_axis` : `[0, window.end]`) —
+  l'avant-boucle reste visible dans la progression, la fin de boucle tombe au
+  bord droit de la barre et la waveform s'arrête là (jamais le rendu au-delà de
+  la boucle) ; la région de boucle est teintée à partir de `window.start`, le
+  curseur repart au début de la boucle (pas à 0) et la waveform est recalculée
+  sur `[0, window.end]` (`waveform_range`). Hors boucle, l'axe reste le rendu
+  complet. Basculer Boucle ou appliquer un A/B relance waveform + plan
+  d'activité + BPM sur le nouvel axe. Le pad, lui, découpe uniquement la boucle
+  (`pad_source_window`) sans l'avant-boucle (demandes user 30/12 : FF8 « boucle
+  juste mais visuellement fausse », puis « montre la partie avant la boucle
+  dans la progression »).
 - **A/B** : deux bords réglables à la souris, mémorisés par piste dans `loops`
   (`db.set_loop_window`) ; le bouton « piste entière » efface la ligne pour que
   le morceau complet redevienne accessible. Les marqueurs A/B brouillons sont

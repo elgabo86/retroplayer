@@ -24,10 +24,11 @@ Standalone repository `elgabo86/retroplayer`: the application and
 - modern dark interface: console-coloured archive list, cards, animated
   transport button, loading spinners on track click (extra clicks ignored while
   loading), details/export sidebar and keyboard shortcuts;
-- waveform progress bar: in loop mode the bar is **the loop window itself**
-  (loop end at the right edge, waveform of the loop, not the full render), with
-  handles, A/B markers, playhead halo, hover time bubble and click/drag seeking;
-  the cursor returns to the loop start (not to 0) and shows the loop count;
+- waveform progress bar: in loop mode the bar runs from the **start of the
+  track to the loop end** (pre-loop part stays visible, loop end at the right
+  edge, waveform stops at loop end — not the full render), with handles, A/B
+  markers, playhead halo, hover time bubble and click/drag seeking; the cursor
+  returns to the loop start (not to 0) and shows the loop count;
 - channel activity map (FL Studio playlist-like): one lane per channel with
   coloured blocks where each channel sounds, time grid, loop window and
   playhead, analyser running in the background;
