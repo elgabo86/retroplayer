@@ -29,7 +29,7 @@ use crate::activity::ChannelActivity;
 use crate::meter::ChannelMeter;
 use crate::widgets::{
     PadTile, TimelineView, brand_mark, channel_map, channel_map_height, channel_strip,
-    indicator_dot, pad_tile, paint_eq, paint_spinner, pill_button, tab_button, timeline,
+    indicator_dot, pad_tile, paint_eq, paint_spinner, pill_button, timeline,
     transport_play,
 };
 
@@ -250,6 +250,9 @@ struct App {
     /// Mono : prise directe sur la tranche choisie avec aimant sur le temps ;
     /// sinon file FIFO de plusieurs pads à la couture suivante.
     pad_mono: bool,
+    /// Suivre : si la piste globale joue, le pad cliqué reprend à la même
+    /// phase rythmique au lieu de repartir du début de la tranche.
+    pad_follow: bool,
     /// Correction manuelle du BPM (facteur appliqué au BPM détecté).
     bpm_scale: f64,
 }
@@ -369,6 +372,7 @@ impl App {
             pad_pending: Vec::new(),
             pad_turn_seen: 0,
             pad_mono: false,
+            pad_follow: true,
             bpm_scale: 1.0,
         };
         app.refresh_cached();
@@ -1105,11 +1109,12 @@ impl App {
             end: slices.last().map(|s| s.end).unwrap_or(0.0),
         };
         let beat = self.effective_bpm().map(|b| 60.0 / b);
+        let follow = self.pad_follow.then(|| beat.unwrap_or(0.0));
         let Some(player) = self.player.as_mut() else {
             return;
         };
         if !self.pad_active {
-            if player.pad_enter(base, &slices, idx) {
+            if player.pad_enter(base, &slices, idx, follow) {
                 self.pad_active = true;
                 self.pad_base = base;
                 self.pad_pending.clear();
@@ -1263,59 +1268,6 @@ impl App {
         ui.horizontal(|ui| {
             brand_mark(ui);
             ui.label(RichText::new("RetroPlayer").strong().size(17.0));
-            ui.add_space(8.0);
-            if tab_button(ui, "Catalogue", self.view == View::Catalogue && !self.show_tracks)
-                .clicked()
-            {
-                self.view = View::Catalogue;
-                self.show_tracks = false;
-            }
-            if tab_button(
-                ui,
-                &format!("Téléchargés  {}", self.cached.len()),
-                self.view == View::Cached && !self.show_tracks,
-            )
-            .on_hover_text("archives déjà extraites, conservées dans ~/.cache/retroplayer")
-            .clicked()
-            {
-                self.view = View::Cached;
-                self.show_tracks = false;
-                self.refresh_cached();
-            }
-            ui.separator();
-            match self.view {
-                View::Catalogue => {
-                    let reserved = 300.0;
-                    let w = (ui.available_width() - reserved).clamp(150.0, 460.0);
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.query)
-                            .hint_text("Rechercher un jeu, une console, une année…")
-                            .desired_width(w)
-                            .margin(Margin::symmetric(9, 5)),
-                    );
-                    if self.focus_search {
-                        resp.request_focus();
-                        self.focus_search = false;
-                    }
-                    if !self.query.is_empty()
-                        && ui.small_button("x").on_hover_text("effacer").clicked()
-                    {
-                        self.query.clear();
-                    }
-                    ui.label(
-                        RichText::new(format!("{} / {}", self.filtered.len(), self.entries.len()))
-                            .weak()
-                            .small(),
-                    );
-                }
-                View::Cached => {
-                    ui.label(
-                        RichText::new("archives extraites, gardées d'un lancement à l'autre")
-                            .weak()
-                            .small(),
-                    );
-                }
-            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let btn = ui.add_enabled(
                     !self.busy,
@@ -1331,16 +1283,109 @@ impl App {
                 btn.on_hover_text("réinterroge les 24 sites joshw.info (1–2 min)");
             });
         });
+    }
 
+    /// Navigation et contrôles de la liste, dans la colonne de gauche
+    /// uniquement : Catalogue / Téléchargés / Playlist, recherche et filtres.
+    fn left_nav(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_width();
+        let w = ((avail - 12.0) / 3.0).max(68.0);
         ui.horizontal(|ui| {
-            match self.view {
-                View::Catalogue => {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if big_nav_button(
+                ui,
+                "Catalogue",
+                self.view == View::Catalogue && !self.show_tracks,
+                true,
+                w,
+            )
+            .clicked()
+            {
+                self.view = View::Catalogue;
+                self.show_tracks = false;
+            }
+            if big_nav_button(
+                ui,
+                &format!("Téléchargés {}", self.cached.len()),
+                self.view == View::Cached && !self.show_tracks,
+                true,
+                w,
+            )
+            .on_hover_text("archives déjà extraites, conservées dans ~/.cache/retroplayer")
+            .clicked()
+            {
+                self.view = View::Cached;
+                self.show_tracks = false;
+                self.refresh_cached();
+            }
+            if big_nav_button(
+                ui,
+                &format!("Playlist {}", self.tracks.len()),
+                self.show_tracks,
+                !self.tracks.is_empty(),
+                w,
+            )
+            .on_hover_text("playlist de l'archive ouverte")
+            .clicked()
+            {
+                self.show_tracks = true;
+            }
+        });
+        ui.add_space(4.0);
+        if self.show_tracks {
+            let bw = ui.available_width();
+            if ui
+                .add_sized(
+                    [bw, 32.0],
+                    Button::new(RichText::new("Retour").strong().size(14.0).color(theme::BG))
+                        .fill(theme::ACCENT)
+                        .stroke(Stroke::new(1.0, theme::ACCENT))
+                        .corner_radius(9),
+                )
+                .on_hover_text("revenir au catalogue / téléchargés")
+                .clicked()
+            {
+                self.show_tracks = false;
+            }
+            ui.add_space(4.0);
+            ui.separator();
+            self.tracks_panel(ui);
+            return;
+        }
+        match self.view {
+            View::Catalogue => {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .hint_text("Rechercher un jeu, une console, une année…")
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(9, 5)),
+                );
+                if self.focus_search {
+                    resp.request_focus();
+                    self.focus_search = false;
+                }
+                ui.horizontal(|ui| {
+                    if !self.query.is_empty()
+                        && ui.small_button("x").on_hover_text("effacer").clicked()
+                    {
+                        self.query.clear();
+                    }
+                    ui.label(
+                        RichText::new(format!("{} / {}", self.filtered.len(), self.entries.len()))
+                            .weak()
+                            .small(),
+                    );
+                });
+                let avail = ui.available_width();
+                let cw = ((avail - 8.0) * 0.58).max(100.0);
+                let sw = (avail - cw - 8.0).max(80.0);
+                ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("console")
                         .selected_text(match self.console_filter {
                             Some(c) => format!("console : {c}"),
                             None => "toutes les consoles".to_string(),
                         })
-                        .width(210.0)
+                        .width(cw)
                         .show_ui(ui, |ui| {
                             if ui
                                 .selectable_label(
@@ -1363,7 +1408,7 @@ impl App {
                         });
                     egui::ComboBox::from_id_salt("tri")
                         .selected_text(self.sort.label())
-                        .width(170.0)
+                        .width(sw)
                         .show_ui(ui, |ui| {
                             for (s, label) in [
                                 (SortBy::Name, "nom (A-Z)"),
@@ -1375,17 +1420,20 @@ impl App {
                                 }
                             }
                         });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("{} consoles", self.consoles.len()))
-                                .weak()
-                                .small(),
-                        );
-                    });
-                }
-                View::Cached => {
-                    let total: u64 = self.cached.iter().map(|c| c.bytes).sum();
-                    let tracks: usize = self.cached.iter().map(|c| c.tracks).sum();
+                });
+                ui.label(
+                    RichText::new(format!("{} consoles", self.consoles.len()))
+                        .weak()
+                        .small(),
+                );
+                ui.add_space(2.0);
+                ui.separator();
+                self.entries_panel(ui);
+            }
+            View::Cached => {
+                let total: u64 = self.cached.iter().map(|c| c.bytes).sum();
+                let tracks: usize = self.cached.iter().map(|c| c.tracks).sum();
+                ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
                             "{} archives · {} · {tracks} pistes",
@@ -1400,9 +1448,12 @@ impl App {
                             self.refresh_cached();
                         }
                     });
-                }
+                });
+                ui.add_space(2.0);
+                ui.separator();
+                self.cached_panel(ui);
             }
-        });
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -2383,6 +2434,7 @@ impl App {
         let raw_bpm = self.bpm;
         let scale = self.bpm_scale;
         let mono = self.pad_mono;
+        let follow = self.pad_follow;
         let active = self.pad_active;
         let whole = self.pad_whole;
         let slice_len = (base_end - base_start) / self.pad_slices.len().max(1) as f64;
@@ -2415,6 +2467,7 @@ impl App {
         let mut new_whole: Option<bool> = None;
         let mut do_auto = false;
         let mut new_mono: Option<bool> = None;
+        let mut new_follow: Option<bool> = None;
         let mut bpm_edit: Option<f64> = None;
         let mut scale_new: Option<f64> = None;
         ui.horizontal(|ui| {
@@ -2503,6 +2556,16 @@ impl App {
             {
                 new_mono = Some(!mono);
             }
+            if pill_button(ui, "Suivre", follow, theme::ACCENT, true)
+                .on_hover_text(
+                    "suivre : si la piste globale joue et qu'on clique un pad, la tranche \
+                     reprend à la même phase rythmique (aimant sur le temps) au lieu de \
+                     couper le son et repartir du début de la tranche",
+                )
+                .clicked()
+            {
+                new_follow = Some(!follow);
+            }
             if active {
                 ui.label(RichText::new("pad actif").small().color(theme::ACCENT));
             }
@@ -2582,6 +2645,14 @@ impl App {
                 "Mode mono : prise directe + aimant sur le temps".into()
             } else {
                 "Mode file : plusieurs pads s'enchaînent".into()
+            };
+        }
+        if let Some(f) = new_follow {
+            self.pad_follow = f;
+            self.status = if f {
+                "Mode suivre : le pad reprend la phase de la piste".into()
+            } else {
+                "Mode suivre coupé : le pad repart du début de la tranche".into()
             };
         }
         ui.add_space(8.0);
@@ -3325,71 +3396,8 @@ impl eframe::App for App {
                     .inner_margin(Margin::same(10)),
             )
             .show(ui, |ui| {
-                let mut back = false;
-                let mut open_playlist = false;
-                ui.horizontal(|ui| {
-                    if self.show_tracks {
-                        if ui
-                            .add(
-                                Button::new(RichText::new("Retour").size(12.0))
-                                    .corner_radius(8)
-                                    .min_size(Vec2::new(0.0, 24.0)),
-                            )
-                            .on_hover_text("revenir au catalogue / téléchargés")
-                            .clicked()
-                        {
-                            back = true;
-                        }
-                        ui.label(RichText::new("Playlist").strong().size(13.0));
-                    } else {
-                        ui.label(
-                            RichText::new(match self.view {
-                                View::Catalogue => "Catalogue",
-                                View::Cached => "Téléchargés",
-                            })
-                            .strong()
-                            .size(13.0),
-                        );
-                        if self.tracks_entry.is_some() && !self.tracks.is_empty() {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        Button::new(
-                                            RichText::new(format!(
-                                                "Playlist ({})",
-                                                self.tracks.len()
-                                            ))
-                                            .size(12.0),
-                                        )
-                                        .corner_radius(8)
-                                        .min_size(Vec2::new(0.0, 24.0)),
-                                    )
-                                    .on_hover_text("revenir à la playlist de l'archive ouverte")
-                                    .clicked()
-                                {
-                                    open_playlist = true;
-                                }
-                            });
-                        }
-                    }
-                });
                 ui.add_space(2.0);
-                ui.separator();
-                ui.add_space(2.0);
-                if self.show_tracks {
-                    self.tracks_panel(ui);
-                } else {
-                    match self.view {
-                        View::Catalogue => self.entries_panel(ui),
-                        View::Cached => self.cached_panel(ui),
-                    }
-                }
-                if back {
-                    self.show_tracks = false;
-                }
-                if open_playlist {
-                    self.show_tracks = true;
-                }
+                self.left_nav(ui);
             });
 
         egui::Panel::right("details")
@@ -3431,6 +3439,40 @@ impl eframe::App for App {
 }
 
 // ---------------------------------------------------------------- helpers
+
+fn big_nav_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    width: f32,
+) -> egui::Response {
+    let text_col = if !enabled {
+        theme::MUTED.gamma_multiply(0.5)
+    } else {
+        theme::TEXT
+    };
+    let fill = if !enabled {
+        theme::CARD.gamma_multiply(0.5)
+    } else if active {
+        theme::ACCENT_SOFT
+    } else {
+        theme::CARD
+    };
+    let stroke = if active {
+        Stroke::new(1.2, theme::ACCENT)
+    } else {
+        Stroke::new(1.0, theme::BORDER)
+    };
+    ui.add_enabled(
+        enabled,
+        Button::new(RichText::new(label).size(12.5).strong().color(text_col))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(9)
+            .min_size(Vec2::new(width, 32.0)),
+    )
+}
 
 /// Axe temporel affiché. En boucle : du début de la piste jusqu'à la fin de
 /// la boucle — l'avant-boucle reste visible dans la progression, la fin de

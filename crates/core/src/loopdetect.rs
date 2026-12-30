@@ -33,6 +33,19 @@ impl Estimate {
 /// Cherche la boucle d'un rendu de `total` secondes, s'il en contient une.
 /// `None` = aucune répétition nette (le morceau ne boucle pas).
 pub fn detect(pcm: &[f32], channels: u16, rate: u32, total: f64) -> Option<Estimate> {
+    detect_with_score(pcm, channels, rate, total, 0.80)
+}
+
+/// Comme `detect`, avec un seuil de corrélation fine réglable : les rendus
+/// USF N64 (synthèse qui varie légèrement d'une passe à l'autre) plafonnent
+/// autour de 0,75 sur une vraie boucle (vécu 30/12 : Kirby 64 « Boss »).
+pub fn detect_with_score(
+    pcm: &[f32],
+    channels: u16,
+    rate: u32,
+    total: f64,
+    min_refine_score: f64,
+) -> Option<Estimate> {
     let ch = channels.max(1) as usize;
     if total < 10.0 || pcm.len() < ch * rate as usize / 2 {
         return None;
@@ -152,7 +165,7 @@ pub fn detect(pcm: &[f32], channels: u16, rate: u32, total: f64) -> Option<Estim
         let Some((refined, score)) = refine_env(&fine_env, fine_hop_s, *p) else {
             continue;
         };
-        if score < 0.80 {
+        if score < min_refine_score {
             continue;
         }
         // à qualité comparable on garde la période la plus courte : boucler

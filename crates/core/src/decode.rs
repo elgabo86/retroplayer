@@ -317,7 +317,13 @@ fn compute_window(
     // détection que les PSF retrouve sur l'enveloppe. Trouvée → fenêtre
     // affichée/exportée et lecture PCM ; sinon repli sur la durée du rip.
     if crate::psf::is_n64_usf(&track.file) {
-        return detect_window(pcm, channels, rate, total);
+        return match crate::loopdetect::detect_with_score(pcm, channels, rate, total, 0.70) {
+            // un motif rythmique court (menu DKR « Options » : 16 s sur 63 s)
+            // trompe l'enveloppe sans être la boucle du morceau : on exige que
+            // la période couvre une part substantielle du rendu
+            Some(e) if e.period >= total * 0.40 => (Some(e.window()), Some(e.passes)),
+            _ => (None, None),
+        };
     }
     // `.m3u` : la durée annoncée est arrondie à la seconde, donc presque
     // toujours un peu courte. Le rendu contient plusieurs tours : on recale

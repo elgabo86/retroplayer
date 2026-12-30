@@ -905,7 +905,18 @@ impl Player {
     /// tranche `slices[clicked]` démarre immédiatement en boucle. Un clic sur
     /// un pad ne doit jamais laisser la piste entière continuer ni attendre une
     /// couture (vécu 30/12 : « il continue à jouer la musique entière »).
-    pub fn pad_enter(&mut self, base: LoopWindow, slices: &[LoopWindow], clicked: usize) -> bool {
+    /// `follow` = mode Suivre : si la piste globale jouait, la tranche cliquée
+    /// reprend à la même phase rythmique (aimantée sur le temps le plus proche
+    /// si `Some(beat)`), au lieu de repartir du début de la tranche. En PCM la
+    /// bascule se fait par `shared.seek` dans la source en cours (aucune
+    /// coupure du son).
+    pub fn pad_enter(
+        &mut self,
+        base: LoopWindow,
+        slices: &[LoopWindow],
+        clicked: usize,
+        follow: Option<f64>,
+    ) -> bool {
         if self.pcm.is_none() || slices.is_empty() || clicked >= slices.len() {
             return false;
         }
@@ -923,13 +934,36 @@ impl Player {
         if ce <= cs {
             return false;
         }
+        let live = self.live.is_some();
+        let active = (live || !self.sink.empty()) && !self.paused;
+        let pos = if active { self.position() } else { 0.0 };
+        let mut start_pos = slice.start;
+        if active {
+            if let Some(beat) = follow {
+                if let Some(cur) = slices
+                    .iter()
+                    .find(|s| pos >= s.start - 1e-4 && pos < s.end - 1e-4)
+                {
+                    let mut rel = (pos - cur.start).max(0.0);
+                    if beat > 0.05 {
+                        let q = (rel / beat).round() * beat;
+                        let tol = (beat * 0.16).clamp(0.045, 0.10);
+                        if (rel - q).abs() <= tol {
+                            rel = q;
+                        }
+                    }
+                    let slen = slice.len().max(0.001);
+                    let rel = rel.rem_euclid(slen).min(slen - 0.001);
+                    start_pos = (slice.start + rel).clamp(slice.start, slice.end);
+                }
+            }
+        }
         if !self.pad_active {
             self.pad_prev_looping = self.looping;
             self.pad_prev_natural = self.natural;
             self.pad_base = base;
             self.pad_active = true;
         }
-        self.stop_live();
         self.cancel_queued_loop();
         self.cancel_queued_segment();
         self.shared.stop.store(0, Ordering::Relaxed);
@@ -938,14 +972,23 @@ impl Player {
         self.shared.loop_start.store(cs, Ordering::Relaxed);
         self.shared.loop_end.store(ce, Ordering::Relaxed);
         self.shared.looping.store(true, Ordering::Relaxed);
+        let fps = (self.rate as f64 * self.channels as f64).max(1.0);
+        let target = (start_pos.clamp(0.0, self.total.max(0.0)) * fps).round() as i64;
+        if !live && active && !self.sink.empty() {
+            // PCM déjà en cours : on saute dans la source sans arrêter le son
+            self.shared.pos.store(target.max(0) as u64, Ordering::Relaxed);
+            self.shared.seek.store(target, Ordering::Relaxed);
+            return true;
+        }
+        self.stop_live();
         self.sink.stop();
-        self.queue_from(slice.start);
+        self.queue_from(start_pos);
         // `queue_from` remet la bascule à zéro : on réaffirme la fenêtre après
         // pour que la source démarre dans la tranche cliquée
         self.shared.loop_start.store(cs, Ordering::Relaxed);
         self.shared.loop_end.store(ce, Ordering::Relaxed);
         self.shared.looping.store(true, Ordering::Relaxed);
-        self.shared.pos.store(cs, Ordering::Relaxed);
+        self.shared.pos.store(target.max(0) as u64, Ordering::Relaxed);
         self.sink.play();
         true
     }
@@ -1682,7 +1725,7 @@ mod tests {
                 end: 0.75,
             },
         ];
-        assert!(p.pad_enter(base, &slices, 1));
+        assert!(p.pad_enter(base, &slices, 1, None));
         let w = p.window();
         assert!(
             (w.start - 0.25).abs() < 0.002 && (w.end - 0.5).abs() < 0.002,
@@ -1718,7 +1761,7 @@ mod tests {
                 end: 1.0,
             },
         ];
-        assert!(p.pad_enter(base, &slices, 0));
+        assert!(p.pad_enter(base, &slices, 0, None));
         assert!(p.pad_mono_take(slices[1], Some(0.5)));
         let w = p.window();
         assert!(

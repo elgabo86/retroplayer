@@ -93,24 +93,6 @@ pub fn pill_button(
     )
 }
 
-/// Onglet de la barre supérieure.
-pub fn tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> Response {
-    let text_col = if active { theme::TEXT } else { theme::MUTED };
-    let fill = if active { theme::ACCENT_SOFT } else { theme::CARD };
-    let stroke = if active {
-        Stroke::new(1.0, theme::ACCENT)
-    } else {
-        Stroke::new(1.0, theme::BORDER)
-    };
-    ui.add(
-        egui::Button::new(RichText::new(label).size(13.0).color(text_col).strong())
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(9)
-            .min_size(Vec2::new(0.0, 30.0)),
-    )
-}
-
 /// Gros bouton lecture / pause circulaire, avec halo au survol.
 pub fn transport_play(ui: &mut egui::Ui, paused: bool, enabled: bool) -> Response {
     let size = 38.0;

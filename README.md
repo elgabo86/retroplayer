@@ -36,12 +36,16 @@ Standalone repository `elgabo86/retroplayer`: the application and
 - playback speed control (0.5x–2x logarithmic slider, `1x` reset button,
   pitch follows speed like a turntable, kept across tracks);
 - rhythmic **Pad slicer** (Fruity Slicer / Serato Sample style): always shown
-  in the central panel (tracks live in the left panel playlist view, with a
-  back button to Catalogue/Téléchargés; opening an archive makes the playlist
-  take over, and the app starts on Téléchargés when cached archives exist);
-  viewing the pad does not pause global playback — the tile under the playhead
-  is highlighted and shows progress while the track plays; the first pad click
-  stops global playback and starts its slice immediately; a **Zone** toggle
+  in the central panel; the left column holds the only navigation (large
+  Catalogue / Téléchargés / Playlist buttons, search, filters) and switches
+  between the archive list and the opened archive playlist (opening an archive
+  makes the playlist take over; a full-width accent **Retour** button goes back,
+  and the app starts on Téléchargés when cached archives exist); viewing the
+  pad does not pause global playback — the tile under the playhead is
+  highlighted and shows progress while the track plays; the first pad click
+  plays its slice immediately and **Suivre** (on by default) keeps the global
+  track's rhythmic phase instead of cutting and restarting from the slice
+  start (PCM switches via `shared.seek` without a gap); a **Zone** toggle
   slices either the loop only (`Boucle`) or the whole track (`Tout`) on a
   bar-aligned grid (4/8/16/32/64 targets, bars of 4 beats when applicable) or
   automatically on detected attacks, with one waveform tile per slice and an
@@ -149,9 +153,11 @@ database).
 - Natural loop: `LiveStream` (producer thread + bounded ring) pulls PCM from
   `zx_player_render` with `looped=1`, with no PCM jump or fade. PCM mode
   (`LoopSource`) remains for manual A/B, vgmstream, and N64 USF when a musical
-  loop period is detected inside the rip (e.g. DKR Fossil Canyon: 7.65 s intro
-  then 73.60 s loop, shown on the progress bar; the N64 driver otherwise loops
-  on the full `length/fade`).
+  loop period is detected inside the rip with a relaxed 0.70 score and at
+  least 40 % of the render (e.g. DKR Fossil Canyon: 7.65 s intro then 73.60 s
+  loop, shown on the progress bar; Kirby 64 Boss: 0.47→63.42 s; short
+  rhythmic motifs such as DKR Options 16 s on 63 s are rejected and fall back
+  to the full `length/fade`).
 - `.m3u` files round to the second: `loopdetect::refine_announced` snaps the
   period to the rendered audio (Kirby NES announces 38 s for 38.318 s).
 - Loop period detection refines on a 5 ms RMS envelope (SPC resampling shifts
@@ -164,8 +170,10 @@ database).
   through `shared.seek` at the same beat phase with nearest-beat snap; BPM
   comes from mean-centred onset autocorrelation on a 5 ms RMS envelope
   (`tempo::estimate`, folded to 60–180 BPM and snapped to whole 4/4 bars of
-  the loop; Yoshi SNES Underground = 97.66 BPM / 18 bars, Ape Escape Fossil
-  Field = 163.57 BPM), auto slices from onset peaks (`slice::detect_slices`);
+  the loop only when the snapped tempo keeps at least 85 % of the raw
+  autocorrelation score; Yoshi SNES Underground = 97.66 BPM / 18 bars, Ape
+  Escape Fossil Field = 163.57 BPM, DKR Walrus Cove = 98.0 BPM), auto slices
+  from onset peaks (`slice::detect_slices`);
   grid slices snap to bars (or beats), so fixing the BPM fixes the cut
   positions.
 - `.m3u` files are 0-indexed (GBS): zxtune counts from 1 (`#0` is invalid),

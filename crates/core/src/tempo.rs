@@ -137,7 +137,14 @@ pub fn estimate(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> 
         let k = bars.round();
         if k >= 1.0 && (bars - k).abs() <= (bars * 0.02).max(0.04) {
             let snapped = k * 240.0 / duration;
-            if (55.0..=185.0).contains(&snapped) {
+            // ne caler sur les mesures que si le tempo recalé corrèle encore
+            // avec les attaques : sinon on tord un vrai tempo pour faire un
+            // compte de mesures rond (vécu DKR N64 « Walrus Cove » : 98,15
+            // corrigé en 99,70, score d'autocorrélation 0,54 → -0,02 et
+            // découpage qui dérivait d'une seconde sur la boucle)
+            let s_raw = score_at(out);
+            let s_snap = score_at(snapped);
+            if (55.0..=185.0).contains(&snapped) && s_snap >= s_raw * 0.85 {
                 out = snapped;
             }
         }

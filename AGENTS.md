@@ -99,27 +99,29 @@ cette interface, refait là entièrement comme un pro ») : thème sombre soign�
 cartes et pastilles arrondies, transitions animées, trois colonnes + lecteur en
 bas.
 
-- Barre supérieure : marque, onglets **Catalogue** / **Téléchargés** (badge du
-  nombre d'archives en cache), recherche multi-mots (Ctrl F), filtre console,
-  tri nom / console / date, bouton « Mettre à jour ».
-- Colonne de gauche : **deux vues séparées** (`show_tracks`) — la liste
-  **Catalogue / Téléchargés** (lignes dessinées, pastille de console colorée
-  stable par console, point vert si l'archive est en cache, sélection = barre
-  d'accent ; double-clic → téléchargement, extraction, playlist) ou la
-  **playlist** de l'archive ouverte (`tracks_panel` : en-tête `tracks_entry`,
-  compositeur/album/tags, mini-égaliseur animé sur la piste en lecture,
-  **spinner + ligne ambrée** pendant le chargement `loading_track` : le clic
-  suivant est ignoré pendant qu'elle charge, le lecteur affiche
-  « Chargement · titre » avec barre indéterminée). Ouvrir une archive
-  (`Msg::Tracks`) fait **prendre le dessus** à la playlist ; un bouton
-  `Retour` revient à la vue liste (Catalogue ou Téléchargés, badge
-  `Playlist (N)` pour y retourner), et cliquer un onglet Catalogue/Téléchargés
-  de la barre supérieure quitte aussi la playlist. La colonne numéro de la
-  liste des pistes s'élargit au-delà de 99 entrées pour ne pas chevaucher la
-  durée (`num_extra`). Dans la vue **Téléchargés**, ouvrir une archive ne
-  bascule **pas** sur Catalogue (vécu 30/12 : « ça me ramène dans le
-  catalogue »). **Au lancement**, si des archives sont déjà extraites,
-  l'application ouvre directement la vue **Téléchargés** au lieu du Catalogue.
+- Barre supérieure : marque + seul le bouton « Mettre à jour » (la navigation
+  et la recherche vivent uniquement dans la colonne de gauche).
+- Colonne de gauche : navigation complète (`left_nav`, `big_nav_button`) —
+  trois grands boutons **Catalogue / Téléchargés (N) / Playlist (N)**, la
+  recherche multi-mots (Ctrl F), le filtre console, le tri nom / console / date
+  et les compteurs n'apparaissent que dans cette colonne (vue Catalogue) ;
+  bouton « rafraîchir » et statistiques dans Téléchargés. **Deux vues séparées**
+  (`show_tracks`) — la liste **Catalogue / Téléchargés** (lignes dessinées,
+  pastille de console colorée stable par console, point vert si l'archive est
+  en cache, sélection = barre d'accent ; double-clic → téléchargement,
+  extraction, playlist) ou la **playlist** de l'archive ouverte (`tracks_panel` :
+  en-tête `tracks_entry`, compositeur/album/tags, mini-égaliseur animé sur la
+  piste en lecture, **spinner + ligne ambrée** pendant le chargement
+  `loading_track` : le clic suivant est ignoré pendant qu'elle charge, le
+  lecteur affiche « Chargement · titre » avec barre indéterminée). Ouvrir une
+  archive (`Msg::Tracks`) fait **prendre le dessus** à la playlist ; un grand
+  bouton **Retour** plein accent (toute la largeur) revient à la vue liste, et
+  le bouton **Playlist (N)** y ramène. La colonne numéro de la liste des pistes
+  s'élargit au-delà de 99 entrées pour ne pas chevaucher la durée (`num_extra`).
+  Dans la vue **Téléchargés**, ouvrir une archive ne bascule **pas** sur
+  Catalogue (vécu 30/12 : « ça me ramène dans le catalogue »). **Au lancement**,
+  si des archives sont déjà extraites, l'application ouvre directement la vue
+  **Téléchargés** au lieu du Catalogue.
 - Colonne centrale : **le pad rythmique en permanence** (plus d'onglet
   Pistes/Pad).
 - **Téléchargement/extraction** : double-cliquer une archive non extraite passe
@@ -177,12 +179,16 @@ bas.
   seule (sans l'avant-boucle) ou `Tout` (piste entière), via `pad_source_window`
   et `pad_whole` (demandes user 30/12 : FF8 « boucle juste mais visuellement
   fausse », puis « montre la partie avant la boucle dans la progression »).
-  **USF N64** : `decode::compute_window` ne renvoie plus `None` par principe ;
-  il tente la détection de période comme les PSF (DKR « Fossil Canyon » :
-  intro 7,65 s puis boucle 73,60 s ; le progress bar affiche donc le début de
-  boucle). Quand une fenêtre USF est détectée, la lecture passe sur le PCM
-  (`usf_window` force `natural=false`) car zxtune boucle sur la durée totale du
-  rip (`length/fade`) et non sur la période musicale.
+  **USF N64** : `decode::compute_window` tente la détection de période comme
+  les PSF avec un seuil de corrélation fine abaissé à 0,70 (la synthèse N64
+  varie entre passes : Kirby 64 « Boss » plafonne à 0,75 ; boucle 0,47→63,42 s)
+  et **n'accepte la période que si elle couvre ≥ 40 % du rendu** : un motif
+  rythmique court trompe l'enveloppe RMS (DKR « Options, Level Selection » :
+  16 s détectés sur 63 s, la piste se jouait 16 s au lieu de 1:03 → repli sur
+  la longueur du rip). Fossil Canyon : intro 7,65 s puis boucle 73,60 s, affichée
+  sur la progress bar. Quand une fenêtre USF est détectée, la lecture passe sur
+  le PCM (`usf_window` force `natural=false`) car zxtune boucle sur la durée
+  totale du rip (`length/fade`) et non sur la période musicale.
 - **A/B** : deux bords réglables à la souris, mémorisés par piste dans `loops`
   (`db.set_loop_window`) ; le bouton « piste entière » efface la ligne pour que
   le morceau complet redevienne accessible. Les marqueurs A/B brouillons sont
@@ -218,17 +224,22 @@ bas.
   de gel de la GUI) ; un décalage > 140 ms (seek, boucle PCM) resynchronise par
   `seek_ms`. Les canaux coupés gardent leur mètre actif en gris.
 - **Pad rythmique (slicer, style Fruity Slicer / Serato Sample)** : colonne
-  centrale **en permanence** (les pistes sont passées en bas à gauche) ; le
-  bouton **Pad** du transport et la touche `P` quittent le mode pad actif pour
-  revenir à la lecture globale. **Afficher le pad ne coupe pas la musique** :
-  tant qu'on ne clique pas une tranche, la lecture globale continue ; la tuile
-  sous la tête de lecture est allumée avec sa progression pendant qu'elle joue
-  (`active_idx` hors `pad_active`). Le premier pad cliqué coupe la lecture
-  globale (PCM ou flux live) et joue sa tranche immédiatement (`Player::pad_enter`,
-  que la piste joue ou non : jamais de clic mis en file derrière la musique,
-  vécu 30/12) ; la grille active n'est jamais remplacée sous les doigts par
-  l'arrivée asynchrone du BPM (`ensure_pad_slices` : tant que `pad_active`,
-  une clé différente attend la sortie du pad). **Zone** : `Boucle` (fenêtre de
+  centrale **en permanence** (la playlist est une vue séparée de la colonne de
+  gauche) ; le bouton **Pad** du transport et la touche `P` quittent le mode
+  pad actif pour revenir à la lecture globale. **Afficher le pad ne coupe pas
+  la musique** : tant qu'on ne clique pas une tranche, la lecture globale
+  continue ; la tuile sous la tête de lecture est allumée avec sa progression
+  pendant qu'elle joue (`active_idx` hors `pad_active`). Le premier pad cliqué
+  joue sa tranche immédiatement (`Player::pad_enter`, que la piste joue ou non :
+  jamais de clic mis en file derrière la musique, vécu 30/12). **Mode Suivre**
+  (`pad_follow`, activé par défaut) : si la piste globale jouait, la tranche
+  cliquée reprend à la **même phase rythmique** (aimant sur le temps proche)
+  au lieu de couper le son et repartir du début ; en PCM la bascule passe par
+  `shared.seek` dans la source en cours (aucune coupure), en flux live il faut
+  basculer sur le PCM à cette phase. Désactivé : la tranche démarre à son début.
+  La grille active n'est jamais remplacée sous les doigts par l'arrivée
+  asynchrone du BPM (`ensure_pad_slices` : tant que `pad_active`, une clé
+  différente attend la sortie du pad). **Zone** : `Boucle` (fenêtre de
   boucle seule, sans avant-boucle) ou `Tout` (piste entière, grille calée sur
   le début de boucle pour rester alignée), via `pad_source_window` / `pad_whole` ;
   `Auto` découpe la même zone. Découpe en tuiles colorées avec mini-waveform
@@ -240,9 +251,12 @@ bas.
   (`tempo::estimate`, enveloppe RMS **5 ms** — 10 ms lissait les attaques des
   breakbeats et donnait l'alias 2/3 : Ape Escape « Fossil Field » 109,5 au
   lieu de 163,6 BPM —, onset centré, balayage 60–220 puis repli conventionnel
-  dans 60–180 et **calage sur un nombre entier de mesures 4/4** de la boucle :
-  Yoshi SNES « Underground » = 97,66 BPM / 18 mesures, et non 96,95 ni 194 ;
-  mesure sur la boucle seule, pas l'avant-boucle) ; affiché dans un champ
+  dans 60–180 et **calage sur un nombre entier de mesures 4/4** de la boucle,
+  validé par l'autocorrélation : le tempo recalé doit garder ≥ 85 % du score
+  brut, sinon on tordrait un vrai tempo (vécu DKR N64 « Walrus Cove » : 98,15
+  → 99,70, score 0,54 → −0,02, découpage qui dérivait d'une seconde) — Yoshi
+  SNES « Underground » = 97,66 BPM / 18 mesures, et non 96,95 ni 194 ; mesure
+  sur la boucle seule, pas l'avant-boucle) ; affiché dans un champ
   éditable (`bpm_scale`, boutons `/2`, `x2`, `auto`) : corriger le tempo
   recalcule la grille de découpe. Un clic gauche (ou touche
   `1-4 / QWER / ASDF / ZXCV` pour les 16 premières) sur un pad :
