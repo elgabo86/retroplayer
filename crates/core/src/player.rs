@@ -1026,12 +1026,12 @@ impl Player {
     }
 
     /// Mode mono : prend directement la main sur la tranche cliquée, sans
-    /// attendre la couture. La nouvelle tranche démarre à la même phase
-    /// rythmique que la précédente (dans la mesure `beat` si fourni), avec un
-    /// aimant sur le temps le plus proche quand on appuie un peu tôt ou tard
-    /// (± ~10 % d'un temps) pour garder le tempo. Bascule par `shared.seek`
-    /// dans la source déjà en cours : aucun trou audio.
-    pub fn pad_mono_take(&mut self, slice: LoopWindow, beat: Option<f64>) -> bool {
+    /// attendre la couture, et **repart toujours du début de cette tranche**
+    /// (retrigger). Reporter la phase de la tranche précédente donnait
+    /// l'impression de « reprendre » au milieu d'un pad quand on revenait
+    /// dessus (vécu 30/12). Bascule par `shared.seek` dans la source déjà en
+    /// cours : aucun trou audio.
+    pub fn pad_mono_take(&mut self, slice: LoopWindow, _beat: Option<f64>) -> bool {
         if !self.pad_active || self.pcm.is_none() {
             return false;
         }
@@ -1041,8 +1041,6 @@ impl Player {
         }
         let live = self.live.is_some();
         let playing = !live && !self.paused && !self.sink.empty();
-        let cur = self.window();
-        let pos = self.position_abs();
         self.cancel_queued_loop();
         self.cancel_queued_segment();
         self.shared.stop.store(0, Ordering::Relaxed);
@@ -1064,22 +1062,7 @@ impl Player {
             self.sink.play();
             return true;
         }
-        let cur_len = (cur.end - cur.start).max(0.001);
-        let mut rel = if pos >= cur.start {
-            (pos - cur.start).rem_euclid(cur_len)
-        } else {
-            0.0
-        };
-        if let Some(b) = beat.filter(|b| b.is_finite() && *b > 0.05) {
-            let q = (rel / b).round() * b;
-            let tol = (b * 0.16).clamp(0.045, 0.10);
-            if (rel - q).abs() <= tol {
-                rel = q;
-            }
-        }
-        let slen = slice.len().max(0.001);
-        let rel = rel.rem_euclid(slen).min(slen - 0.001);
-        let start_pos = (slice.start + rel).clamp(0.0, self.total.max(0.0));
+        let start_pos = slice.start.clamp(0.0, self.total.max(0.0));
         let fps = (self.rate as f64 * self.channels as f64).max(1.0);
         let target = (start_pos * fps).round() as i64;
         self.shared.pos.store(target.max(0) as u64, Ordering::Relaxed);

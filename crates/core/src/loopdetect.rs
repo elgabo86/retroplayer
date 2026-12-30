@@ -230,6 +230,17 @@ pub fn detect_with_score(
         let silence = leading_silence(&env, hop_s, &mono, mrate);
         start = refined.max(silence);
     }
+    // 4c) USF N64 (seuil relâché) : l'enveloppe RMS confond une intro au même
+    // motif rythmique avec le début de la boucle (vécu 30/12, DKR « Frosty
+    // Village » : start 1,137 s au lieu de ~22 s → la fin de la boucle
+    // manquait dans le pad). On recale la période et le point de reprise sur
+    // la forme d'onde décimée : là où le contenu se répète vraiment à
+    // l'échantillon près après une période.
+    if min_refine_score < 0.75 {
+        let (p2, s2) = waveform_fix(pcm, ch, rate, total, period, start);
+        period = p2;
+        start = s2;
+    }
     let passes = ((total - start) / period).round().max(0.0) as u32;
     if period < 4.0 || start + period > total + 0.05 {
         return None;
@@ -546,6 +557,195 @@ fn leading_silence(env: &[f64], hop_s: f64, mono: &[f32], mrate: f64) -> f64 {
         i += 1;
     }
     rough
+}
+
+/// Corrélation de deux tranches de `mono` avec décalage relatif `shift`
+/// (échantillons de `b` par rapport à `a`), moyennes retirées.
+fn corr_shift(a: &[f32], b: &[f32], shift: isize) -> f64 {
+    let n = a.len().min(b.len());
+    let (i0, j0, m) = if shift >= 0 {
+        (0usize, shift as usize, n.saturating_sub(shift as usize))
+    } else {
+        ((-shift) as usize, 0usize, n.saturating_sub((-shift) as usize))
+    };
+    if m < 64 {
+        return 0.0;
+    }
+    let x = &a[i0..i0 + m];
+    let y = &b[j0..j0 + m];
+    let mx = x.iter().map(|v| *v as f64).sum::<f64>() / m as f64;
+    let my = y.iter().map(|v| *v as f64).sum::<f64>() / m as f64;
+    let (mut num, mut ea, mut eb) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..m {
+        let dx = x[i] as f64 - mx;
+        let dy = y[i] as f64 - my;
+        num += dx * dy;
+        ea += dx * dx;
+        eb += dy * dy;
+    }
+    if ea < 1e-12 || eb < 1e-12 {
+        0.0
+    } else {
+        num / (ea * eb).sqrt()
+    }
+}
+
+/// Meilleure corrélation waveform dans `±max_shift` (grossier au pas de 4
+/// échantillons puis fin au pas de 1).
+fn best_shift_corr(a: &[f32], b: &[f32], max_shift: isize) -> (f64, isize) {
+    let mut best = (-2.0f64, 0isize);
+    let mut sh = -max_shift;
+    while sh <= max_shift {
+        let c = corr_shift(a, b, sh);
+        if c > best.0 {
+            best = (c, sh);
+        }
+        sh += 4;
+    }
+    let center = best.1;
+    for sh in (center - 4).max(-max_shift)..=(center + 4).min(max_shift) {
+        let c = corr_shift(a, b, sh);
+        if c > best.0 {
+            best = (c, sh);
+        }
+    }
+    best
+}
+
+/// Recale période et début de boucle sur la forme d'onde (rendus USF N64) :
+/// 1) la période est corrigée par le décalage médian des fenêtres qui
+///    corrèlent fort (la quantification à 1 ms de l'enveloppe laisse passer
+///    ~10 ms sur 56 s, soit un écart audible à la couture et des coupes
+///    décalées) ; 2) le début est cherché là où la corrélation à l'échantillon
+///    près devient franchement soutenue, au lieu de se fier à la seule
+///    enveloppe RMS (qui confond une intro au même motif rythmique).
+fn waveform_fix(
+    pcm: &[f32],
+    channels: usize,
+    rate: u32,
+    total: f64,
+    period: f64,
+    start: f64,
+) -> (f64, f64) {
+    let dec = ((rate as usize) / 2205).max(1);
+    let mrate = rate as f64 / dec as f64;
+    let mono: Vec<f32> = pcm
+        .chunks_exact(dec * channels)
+        .map(|blk| blk.iter().sum::<f32>() / blk.len() as f32)
+        .collect();
+    if mono.len() < (mrate * 4.0) as usize {
+        return (period, start);
+    }
+    let win = ((mrate * 0.5) as usize).max(64);
+    let max_sh = (mrate * 0.04) as isize;
+    if total - period <= 0.5 {
+        return (period, start);
+    }
+    // 1) période : décalage médian des fenêtres qui corrèlent fort
+    let mut shifts: Vec<isize> = Vec::new();
+    let mut t = 0.0;
+    while t + period + 0.5 <= total - 0.01 {
+        let i = (t * mrate) as usize;
+        let j = ((t + period) * mrate) as usize;
+        if j + win > mono.len() {
+            break;
+        }
+        let (c, sh) = best_shift_corr(&mono[i..i + win], &mono[j..j + win], max_sh);
+        if c >= 0.80 {
+            shifts.push(sh);
+        }
+        t += 0.25;
+    }
+    let mut period = period;
+    if shifts.len() >= 8 {
+        shifts.sort_unstable();
+        let med = shifts[shifts.len() / 2];
+        let q1 = shifts[shifts.len() / 4];
+        let q3 = shifts[(shifts.len() * 3) / 4];
+        if (q3 - q1).abs() <= 12 && med != 0 {
+            period += med as f64 / mrate;
+        }
+    }
+    // 2) courbe de corrélation à la période corrigée (petit décalage résiduel)
+    let mut curve: Vec<(f64, f64)> = Vec::new();
+    let mut t = 0.0;
+    while t + period + 0.5 <= total - 0.01 {
+        let i = (t * mrate) as usize;
+        let j = ((t + period) * mrate) as usize;
+        if j + win > mono.len() {
+            break;
+        }
+        let (c, _) = best_shift_corr(&mono[i..i + win], &mono[j..j + win], 6);
+        curve.push((t, c));
+        t += 0.25;
+    }
+    if curve.len() < 8 {
+        return (period, start);
+    }
+    // région soutenue : 4 s de moyenne >= 0,80 sans creux sous 0,55.
+    // Les rendus N64 qui varient entre passes (Kirby « Boss ») ont des pics
+    // isolés mais pas 4 s pleines : ils gardent le début trouvé sur l'enveloppe.
+    let frames4 = 16usize;
+    let mut region_start: Option<f64> = None;
+    for k in 0..curve.len().saturating_sub(frames4) {
+        let slice = &curve[k..k + frames4];
+        let mean = slice.iter().map(|x| x.1).sum::<f64>() / frames4 as f64;
+        let minc = slice.iter().map(|x| x.1).fold(f64::INFINITY, f64::min);
+        if mean >= 0.80 && minc >= 0.55 {
+            region_start = Some(curve[k].0);
+            break;
+        }
+    }
+    let Some(rs) = region_start else {
+        return (period, start);
+    };
+    let cstart = if start + period + 0.5 <= total {
+        let cs = (start * mrate) as usize;
+        let js = ((start + period) * mrate) as usize;
+        if cs + win <= mono.len() && js + win <= mono.len() {
+            best_shift_corr(&mono[cs..cs + win], &mono[js..js + win], 6).0
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    if rs > start + 0.75 && cstart < 0.5 {
+        // frontière fine : fenêtres de 100 ms, moyenne sur 300 ms >= 0,75
+        let wfine = ((mrate * 0.1) as usize).max(32);
+        let stepfine = ((mrate * 0.02) as usize).max(1);
+        let mut fine_t = (rs - 1.0).max(0.0);
+        let mut new_start = rs;
+        while fine_t <= rs + 1.0 && fine_t + period + 0.3 <= total {
+            let i = (fine_t * mrate) as usize;
+            let c0 = best_shift_corr(
+                &mono[i..i + wfine],
+                &mono[((fine_t + period) * mrate) as usize..((fine_t + period) * mrate) as usize + wfine],
+                6,
+            )
+            .0;
+            let mut sum = 0.0;
+            let mut ok = c0 >= 0.55;
+            for k in 1..=2 {
+                let tt = fine_t + 0.1 * k as f64;
+                let ii = (tt * mrate) as usize;
+                let jj = ((tt + period) * mrate) as usize;
+                if jj + wfine > mono.len() || ii + wfine > mono.len() {
+                    ok = false;
+                    break;
+                }
+                let c = best_shift_corr(&mono[ii..ii + wfine], &mono[jj..jj + wfine], 6).0;
+                sum += c;
+            }
+            if ok && (c0 + sum) / 3.0 >= 0.75 {
+                new_start = fine_t;
+                break;
+            }
+            fine_t += stepfine as f64 / mrate;
+        }
+        return (period, new_start);
+    }
+    (period, start)
 }
 
 #[cfg(test)]

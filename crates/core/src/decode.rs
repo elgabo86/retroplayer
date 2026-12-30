@@ -223,7 +223,20 @@ fn decode_lib(track: &Track, channels_mask: u64) -> Result<Decoded> {
     if channels_mask != 0 {
         player.set_channels_mask(channels_mask);
     }
-    let frames_total = ((dur_ms as f64 / 1000.0) * rate as f64).round() as usize;
+    // USF N64 : le rendu de `length` secondes s'arrête parfois au milieu d'une
+    // reprise interne (DKR « Walrus Cove » : boucle réelle 79,61 s sur 80 s ;
+    // « Frosty Village » : 102,19 s sur 108 s) ; un motif court (ex. « Options »
+    // 16 s) peut aussi tromper la détection sur le premier passage. On rend
+    // 15 s de plus, la détection travaille sur ce rendu prolongé (la vraie
+    // boucle s'y répète avec assez de recouvrement), puis on retaille le PCM à
+    // la durée annoncée.
+    let usf_extra = if crate::psf::is_n64_usf(&track.file) {
+        15.0
+    } else {
+        0.0
+    };
+    let frames_total =
+        ((dur_ms as f64 / 1000.0 + usf_extra) * rate as f64).round() as usize;
     let channel_count = 2usize;
     let mut pcm: Vec<f32> = Vec::with_capacity(frames_total * channel_count);
     let mut buf = vec![0i16; 4096 * channel_count];
@@ -263,11 +276,62 @@ fn decode_lib(track: &Track, channels_mask: u64) -> Result<Decoded> {
     // absolues (VGM, `.m3u`) suivent le décalage.
     let lead = head_zeros(&pcm, channel_count, rate);
     let shift = lead as f64 / rate as f64;
+    // USF : détecter AVANT de retirer le blanc de tête (le recalage de phase
+    // de l'enveloppe sur Kirby « Boss » échoue après ce glissement de 17 ms),
+    // puis décaler la fenêtre avec le PCM.
+    let usf_window = if usf_extra > 0.0 {
+        let raw_total = pcm.len() as f64 / (channels as f64 * rate as f64);
+        let raw_orig = (dur_ms as f64 / 1000.0).clamp(0.0, raw_total);
+        Some(compute_window(
+            track,
+            &pcm,
+            channels,
+            rate,
+            raw_total,
+            0.0,
+            raw_orig,
+        ))
+    } else {
+        None
+    };
     if lead > 0 {
         pcm.drain(..lead * channel_count);
     }
+    let rendered_total = pcm.len() as f64 / (channels as f64 * rate as f64);
+    // durée annoncée par le rip (après retrait du blanc de tête)
+    let orig_total = (dur_ms as f64 / 1000.0 - shift).clamp(0.0, rendered_total);
+    let (mut window, mut window_passes) = match usf_window {
+        Some((w, p)) => {
+            let shifted = w.and_then(|(a, b)| {
+                let a = (a - shift).max(0.0);
+                let b = (b - shift).max(0.0);
+                (a + 0.05 < b && b <= orig_total + 0.05).then_some((a, b))
+            });
+            let passes = if shifted.is_some() { p } else { None };
+            (shifted, passes)
+        }
+        None => compute_window(
+            track,
+            &pcm,
+            channels,
+            rate,
+            rendered_total,
+            shift,
+            orig_total,
+        ),
+    };
+    if usf_extra > 0.0 {
+        let keep_frames = ((orig_total * rate as f64).round() as usize)
+            .min(pcm.len() / channels as usize);
+        pcm.truncate(keep_frames * channels as usize);
+        if let Some((a, b)) = window {
+            if b > orig_total + 0.05 || a + 0.05 > b {
+                window = None;
+                window_passes = None;
+            }
+        }
+    }
     let total = pcm.len() as f64 / (channels as f64 * rate as f64);
-    let (window, window_passes) = compute_window(track, &pcm, channels, rate, total, shift);
     Ok(Decoded {
         pcm: Arc::new(pcm),
         channels,
@@ -299,6 +363,7 @@ fn compute_window(
     rate: u32,
     total: f64,
     shift: f64,
+    orig_total: f64,
 ) -> (Option<(f64, f64)>, Option<u32>) {
     if is_vgm_file(&track.file) {
         return (
@@ -320,8 +385,14 @@ fn compute_window(
         return match crate::loopdetect::detect_with_score(pcm, channels, rate, total, 0.70) {
             // un motif rythmique court (menu DKR « Options » : 16 s sur 63 s)
             // trompe l'enveloppe sans être la boucle du morceau : on exige que
-            // la période couvre une part substantielle du rendu
-            Some(e) if e.period >= total * 0.40 => (Some(e.window()), Some(e.passes)),
+            // la période couvre une part substantielle de la durée annoncée
+            // (et qu'elle tienne dans le PCM retaillé à cette durée)
+            Some(e)
+                if e.period >= orig_total * 0.40
+                    && e.start + e.period <= orig_total + 0.05 =>
+            {
+                (Some(e.window()), Some(e.passes))
+            }
             _ => (None, None),
         };
     }

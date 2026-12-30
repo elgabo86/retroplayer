@@ -150,6 +150,7 @@ struct App {
 
     query: String,
     last_query: String,
+    cached_query: String,
     console_filter: Option<&'static str>,
     sort: SortBy,
     last_console: Option<&'static str>,
@@ -297,6 +298,7 @@ impl App {
             filtered,
             query: initial_query,
             last_query: String::new(),
+            cached_query: String::new(),
             console_filter: None,
             sort: SortBy::Name,
             last_console: None,
@@ -1431,9 +1433,24 @@ impl App {
                 self.entries_panel(ui);
             }
             View::Cached => {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.cached_query)
+                        .hint_text("Rechercher dans les téléchargés…")
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(9, 5)),
+                );
+                if self.focus_search {
+                    resp.request_focus();
+                    self.focus_search = false;
+                }
                 let total: u64 = self.cached.iter().map(|c| c.bytes).sum();
                 let tracks: usize = self.cached.iter().map(|c| c.tracks).sum();
                 ui.horizontal(|ui| {
+                    if !self.cached_query.is_empty()
+                        && ui.small_button("x").on_hover_text("effacer").clicked()
+                    {
+                        self.cached_query.clear();
+                    }
                     ui.label(
                         RichText::new(format!(
                             "{} archives · {} · {tracks} pistes",
@@ -1715,108 +1732,228 @@ impl App {
             return;
         }
 
-        let mut rows: Vec<(i64, Option<usize>, String, String, u64, usize)> = self
+        // Ligne unique comme le catalogue : console colorée, titre, infos à
+        // droite (pistes · taille) et suppression.
+        struct CachedDisplay {
+            id: i64,
+            idx: Option<usize>,
+            console: String,
+            title: String,
+            tags: String,
+            bytes: u64,
+            tracks: usize,
+            search: String,
+        }
+        let mut rows: Vec<CachedDisplay> = self
             .cached
             .iter()
-            .map(|c| match c.entry_idx {
-                Some(i) => (
-                    c.entry_id,
-                    Some(i),
-                    self.rows[i].console.to_string(),
-                    if self.rows[i].tags.is_empty() {
-                        self.rows[i].title.clone()
-                    } else {
-                        format!("{} [{}]", self.rows[i].title, self.rows[i].tags)
-                    },
-                    c.bytes,
-                    c.tracks,
-                ),
-                None => (
-                    c.entry_id,
-                    None,
-                    "?".to_string(),
-                    format!("archive #{}, absente du catalogue", c.entry_id),
-                    c.bytes,
-                    c.tracks,
-                ),
+            .map(|c| {
+                let (idx, console, title, tags) = match c.entry_idx {
+                    Some(i) => (
+                        Some(i),
+                        self.rows[i].console.to_string(),
+                        self.rows[i].title.clone(),
+                        self.rows[i].tags.clone(),
+                    ),
+                    None => (
+                        None,
+                        "?".to_string(),
+                        format!("archive #{}, absente du catalogue", c.entry_id),
+                        String::new(),
+                    ),
+                };
+                let search = format!("{title} {console} {tags} #{}", c.entry_id).to_lowercase();
+                CachedDisplay {
+                    id: c.entry_id,
+                    idx,
+                    console,
+                    title,
+                    tags,
+                    bytes: c.bytes,
+                    tracks: c.tracks,
+                    search,
+                }
             })
             .collect();
-        rows.sort_by(|a, b| (&a.2, &a.3).cmp(&(&b.2, &b.3)));
+        rows.sort_by(|a, b| (&a.console, &a.title).cmp(&(&b.console, &b.title)));
+        let words: Vec<String> = self
+            .cached_query
+            .to_lowercase()
+            .split_whitespace()
+            .map(|w| w.to_string())
+            .collect();
+        if !words.is_empty() {
+            rows.retain(|r| words.iter().all(|w| r.search.contains(w.as_str())));
+        }
+        if rows.is_empty() {
+            ui.add_space(16.0);
+            ui.label(
+                RichText::new(format!(
+                    "Aucun téléchargé ne correspond à « {} ».",
+                    self.cached_query.trim()
+                ))
+                .weak(),
+            );
+            return;
+        }
 
         let mut open = None;
         let mut delete = None;
         let mut pending = self.pending_delete;
         let count = rows.len();
+        let row_h = 36.0;
+        let weak = ui.visuals().weak_text_color();
+        let strong = ui.visuals().text_color();
+        let accent = ui.visuals().selection.bg_fill;
+        let on_sel = ui.visuals().selection.stroke.color;
         egui::ScrollArea::vertical()
             .id_salt("cached")
             .auto_shrink([false, false])
-            .show_rows(ui, 44.0, count, |ui, range| {
+            .show_rows(ui, row_h, count, |ui, range| {
                 for i in range {
-                    let (id, idx, console, title, bytes, tracks) = &rows[i];
-                    let budget = ((ui.available_width() - 120.0) / 7.1).max(14.0) as usize;
+                    let row = &rows[i];
+                    let selected = row.idx.is_some() && row.idx == self.selected;
+                    let deny = self.tracks_entry.as_ref().map(|e| e.id) == Some(row.id);
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            if ui
-                                .selectable_label(
-                                    false,
-                                    RichText::new(truncate_chars(title, budget)).size(13.0),
-                                )
-                                .on_hover_text(title)
-                                .clicked()
-                            {
-                                open = *idx;
-                            }
-                            ui.label(
-                                RichText::new(format!(
-                                    "{console} · {} · {tracks} pistes",
-                                    fmt_size(*bytes)
-                                ))
-                                .small()
-                                .weak(),
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let full_w = ui.available_width();
+                        let delete_w = 78.0;
+                        let main_w = (full_w - delete_w - 6.0).max(80.0);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(main_w, row_h - 2.0),
+                            Sense::click(),
+                        );
+                        let hovered = resp.hovered();
+                        let painter = ui.painter_at(rect);
+                        let bg = if selected {
+                            accent
+                        } else if hovered {
+                            theme::CARD_HI
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if bg != Color32::TRANSPARENT {
+                            painter.rect_filled(rect, CornerRadius::same(7), bg);
+                        }
+                        if selected {
+                            painter.rect_filled(
+                                Rect::from_min_size(rect.left_top(), Vec2::new(3.0, rect.height())),
+                                CornerRadius::same(2),
+                                on_sel,
                             );
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let confirming = pending == Some(*id);
-                            let label = if confirming { "confirmer" } else { "supprimer" };
-                            let text_col = if confirming {
-                                theme::DANGER
+                        }
+                        let cc = theme::console_color(&row.console);
+                        let chip = Rect::from_min_size(
+                            Pos2::new(rect.left() + 8.0, rect.center().y - 9.0),
+                            Vec2::new(58.0, 18.0),
+                        );
+                        painter.rect_filled(
+                            chip,
+                            CornerRadius::same(5),
+                            Color32::from_rgba_unmultiplied(cc.r(), cc.g(), cc.b(), 34),
+                        );
+                        painter.text(
+                            chip.center(),
+                            Align2::CENTER_CENTER,
+                            &row.console,
+                            FontId::new(9.5, FontFamily::Monospace),
+                            cc,
+                        );
+                        let mut x = chip.right() + 8.0;
+                        if deny {
+                            painter.circle_filled(
+                                Pos2::new(x + 3.0, rect.center().y),
+                                3.0,
+                                theme::LOOP,
+                            );
+                            x += 12.0;
+                        }
+                        let info = format!("{} · {}", plural_tracks(row.tracks), fmt_size(row.bytes));
+                        painter.text(
+                            Pos2::new(rect.right() - 8.0, rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            &info,
+                            FontId::new(10.0, FontFamily::Monospace),
+                            weak,
+                        );
+                        let avail_w = (rect.right() - 8.0 - x - 118.0).max(42.0);
+                        let max_chars = ((avail_w / 6.8).floor() as usize).max(8);
+                        let title = truncate_chars(&row.title, max_chars);
+                        let color = if deny {
+                            theme::LOOP
+                        } else if selected || hovered {
+                            strong
+                        } else {
+                            Color32::from_rgb(0xd2, 0xda, 0xe8)
+                        };
+                        painter.text(
+                            Pos2::new(x, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            title,
+                            FontId::new(13.0, FontFamily::Proportional),
+                            color,
+                        );
+                        if hovered {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            open = row.idx;
+                        }
+                        resp.on_hover_text(format!(
+                            "{}\n{}{}\n{} · {}\ntéléchargé",
+                            row.title,
+                            row.console,
+                            if row.tags.is_empty() {
+                                String::new()
                             } else {
-                                theme::TEXT
-                            };
-                            if ui
-                                .add(
-                                    Button::new(RichText::new(label).size(11.5).color(text_col))
-                                        .corner_radius(8)
-                                        .stroke(Stroke::new(
-                                            1.0,
-                                            if confirming {
-                                                theme::DANGER
-                                            } else {
-                                                theme::BORDER
-                                            },
-                                        )),
-                                )
-                                .on_hover_text(
-                                    "supprime l'archive extraite et ses WAV décodés\n\
-                                     (elle sera retéléchargée à la prochaine ouverture)",
-                                )
-                                .clicked()
-                            {
-                                if confirming {
-                                    delete = Some(*id);
-                                } else {
-                                    pending = Some(*id);
-                                }
+                                format!("  ({})", row.tags)
+                            },
+                            fmt_size(row.bytes),
+                            plural_tracks(row.tracks)
+                        ));
+
+                        let confirming = pending == Some(row.id);
+                        let label = if confirming { "confirmer" } else { "supprimer" };
+                        let text_col = if confirming {
+                            theme::DANGER
+                        } else {
+                            theme::TEXT
+                        };
+                        let btn = ui.add_sized(
+                            [delete_w, 26.0],
+                            Button::new(RichText::new(label).size(11.0).color(text_col))
+                                .corner_radius(8)
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if confirming {
+                                        theme::DANGER
+                                    } else {
+                                        theme::BORDER
+                                    },
+                                )),
+                        );
+                        if btn
+                            .on_hover_text(
+                                "supprime l'archive extraite et ses WAV décodés\n\
+                                 (elle sera retéléchargée à la prochaine ouverture)",
+                            )
+                            .clicked()
+                        {
+                            if confirming {
+                                delete = Some(row.id);
+                            } else {
+                                pending = Some(row.id);
                             }
-                        });
+                        }
                     });
                 }
             });
         self.pending_delete = pending;
         if let Some(i) = open {
             // ouvrir une archive depuis « Téléchargés » ne bascule pas sur le
-            // catalogue : on reste dans la vue courante, la liste des pistes
-            // s'affiche au centre (vécu 30/12 : « ça me ramène dans le catalogue »)
+            // catalogue : on reste dans la vue courante, la playlist s'affiche
+            // dans la colonne de gauche (vécu 30/12 : « ça me ramène dans le
+            // catalogue »)
             self.selected = Some(i);
             if self.view == View::Catalogue {
                 self.scroll_to_selected = true;
@@ -3582,6 +3719,14 @@ fn fmt_size(bytes: u64) -> String {
         1 => format!("{v:.0} Ko"),
         2 => format!("{v:.1} Mo"),
         _ => format!("{v:.2} Go"),
+    }
+}
+
+fn plural_tracks(n: usize) -> String {
+    if n <= 1 {
+        format!("{n} piste")
+    } else {
+        format!("{n} pistes")
     }
 }
 

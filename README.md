@@ -40,8 +40,10 @@ Standalone repository `elgabo86/retroplayer`: the application and
   Catalogue / Téléchargés / Playlist buttons, search, filters) and switches
   between the archive list and the opened archive playlist (opening an archive
   makes the playlist take over; a full-width accent **Retour** button goes back,
-  and the app starts on Téléchargés when cached archives exist); viewing the
-  pad does not pause global playback — the tile under the playhead is
+  and the app starts on Téléchargés when cached archives exist); the Téléchargés
+  list uses the same single-line rows as the catalogue (console chip, title,
+  track count · size, delete/confirm) with its own multi-word search field;
+  viewing the pad does not pause global playback — the tile under the playhead is
   highlighted and shows progress while the track plays; the first pad click
   plays its slice immediately and **Suivre** (on by default) keeps the global
   track's rhythmic phase instead of cutting and restarting from the slice
@@ -50,12 +52,14 @@ Standalone repository `elgabo86/retroplayer`: the application and
   bar-aligned grid (4/8/16/32/64 targets, bars of 4 beats when applicable) or
   automatically on detected attacks, with one waveform tile per slice and an
   editable BPM (5 ms RMS onsets, folded to 60–180 and snapped to whole 4/4
-  bars of the loop — Yoshi SNES Underground = 97.66 BPM / 18 bars, Ape Escape
-  Fossil Field = 163.57 BPM; `/2`, `x2`, `auto` — changing it recomputes the
-  grid); clicking pads chains them at the next slice seam, sample-accurate and
-  in rhythm; **Mono** mode makes each key/click take over immediately at the
-  current rhythmic phase, with snap to the nearest beat when slightly early or
-  late; right-click stops the chain immediately; keys 1-4/QWER/ASDF/ZXCV for
+  bars of the loop when autocorrelation still agrees, then a local 2 ms/6 ms
+  harmonic refinement when it gains ≥ 15 % — Yoshi SNES Underground = 97.66 BPM
+  / 18 bars, Ape Escape Fossil Field = 163.57 BPM, DKR Player Select (Taj) =
+  90.98 BPM; `/2`, `x2`, `auto` — changing it recomputes the grid); clicking
+  pads chains them at the next slice seam, sample-accurate and in rhythm;
+  **Mono** mode makes each key/click take over immediately and restarts the
+  clicked slice from its beginning (retrigger, never resumes mid-slice);
+  right-click stops the chain immediately; keys 1-4/QWER/ASDF/ZXCV for
   the first 16 pads; `P` or the `Pad` transport button leaves pad mode and
   restores the base loop (and the natural zxtune stream when applicable);
 - visible download/extraction progress: spinner + progress bar on the archive
@@ -114,8 +118,8 @@ Standalone repository `elgabo86/retroplayer`: the application and
   the mouse and remembered per track;
 - pad (always in the centre): slice the loop or the whole track (Zone, grid or
   Auto on attacks), click pads in rhythm — they queue and start at the next
-  seam, or with Mono take over immediately at the current phase; `P` or the
-  `Pad` button leaves pad playback and resumes the global track;
+  seam, or with Mono take over immediately from the start of the clicked slice;
+  `P` or the `Pad` button leaves pad playback and resumes the global track;
 - speed: slider in the transport row, `1x` reset;
 - export: target folder + "exporter la piste" (export track) or "exporter la
   boucle" (export loop) in MP3/FLAC.
@@ -153,11 +157,14 @@ database).
 - Natural loop: `LiveStream` (producer thread + bounded ring) pulls PCM from
   `zx_player_render` with `looped=1`, with no PCM jump or fade. PCM mode
   (`LoopSource`) remains for manual A/B, vgmstream, and N64 USF when a musical
-  loop period is detected inside the rip with a relaxed 0.70 score and at
-  least 40 % of the render (e.g. DKR Fossil Canyon: 7.65 s intro then 73.60 s
-  loop, shown on the progress bar; Kirby 64 Boss: 0.47→63.42 s; short
-  rhythmic motifs such as DKR Options 16 s on 63 s are rejected and fall back
-  to the full `length/fade`).
+  loop period is detected with a relaxed 0.70 score and at least 40 % of the
+  announced duration. For USF, decoding renders 15 s beyond `length` so the
+  real loop (DKR Walrus Cove 79.61 s on 80 s, Frosty Village 102.19 s on 108 s,
+  Fossil Canyon 7.65 s intro + 73.60 s loop, Kirby 64 Boss 0.47→63.42 s) has
+  enough overlap, refines period/start on the waveform, then trims PCM back to
+  the announced duration; short rhythmic motifs such as DKR Options 16 s on
+  63 s or Title Theme 21 s on 68 s are rejected and fall back to the full
+  render.
 - `.m3u` files round to the second: `loopdetect::refine_announced` snaps the
   period to the rendered audio (Kirby NES announces 38 s for 38.318 s).
 - Loop period detection refines on a 5 ms RMS envelope (SPC resampling shifts
@@ -167,13 +174,15 @@ database).
   loop seam inside the audio callback (including the crossfade path, which
   blends the tail of the current slice into the next slice's start), so
   clicking several pads ahead chains them in order without gaps; Mono switches
-  through `shared.seek` at the same beat phase with nearest-beat snap; BPM
+  through `shared.seek` and restarts the clicked slice from its start; BPM
   comes from mean-centred onset autocorrelation on a 5 ms RMS envelope
-  (`tempo::estimate`, folded to 60–180 BPM and snapped to whole 4/4 bars of
-  the loop only when the snapped tempo keeps at least 85 % of the raw
-  autocorrelation score; Yoshi SNES Underground = 97.66 BPM / 18 bars, Ape
-  Escape Fossil Field = 163.57 BPM, DKR Walrus Cove = 98.0 BPM), auto slices
-  from onset peaks (`slice::detect_slices`);
+  (`tempo::estimate`, folded to 60–180 BPM, snapped to whole 4/4 bars of the
+  loop only when the snapped tempo keeps at least 85 % of the raw
+  autocorrelation score, then locally refined with a 2 ms/6 ms sliding envelope
+  and harmonic autocorrelation sum when the score gain is ≥ 15 %; Yoshi SNES
+  Underground = 97.66 BPM / 18 bars, Ape Escape Fossil Field = 163.57 BPM, DKR
+  Walrus Cove = 97.94 BPM, Player Select (Taj) = 90.98 BPM), auto slices from
+  onset peaks (`slice::detect_slices`);
   grid slices snap to bars (or beats), so fixing the BPM fixes the cut
   positions.
 - `.m3u` files are 0-indexed (GBS): zxtune counts from 1 (`#0` is invalid),

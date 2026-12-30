@@ -149,7 +149,149 @@ pub fn estimate(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> 
             }
         }
     }
+    // affinage local sur une enveloppe fine (2 ms / 6 ms glissante) et somme
+    // harmonique des autocorrélations (1, 2, 4, 8 temps) : l'enveloppe 5 ms
+    // quantifiée et l'alias d'une subdivision faisaient dériver le tempo
+    // (vécu 30/12, DKR « Player Select (Taj) » : 90,705 au lieu de 90,98 BPM,
+    // les coupes glissaient progressivement d'un quart de temps sur 42 s).
+    // On ne remplace le tempo que si le gain de score est net (≥ 15 %) pour
+    // ne pas toucher aux valeurs déjà justes (Underground, Fossil Field…).
+    if duration >= 8.0 {
+        if let Some((best_bpm, best_score, current_score)) =
+            harmonic_refine(pcm, channels, rate, start, end, out)
+        {
+            if best_score >= current_score * 1.15 && (best_bpm - out).abs() > 0.02 {
+                out = best_bpm;
+            }
+        }
+    }
     Some(out)
+}
+
+/// Affinage local du tempo autour de `around` (BPM) : enveloppe RMS glissante
+/// 6 ms au pas de 2 ms, onsets centrés, score = autocorrélation au temps + ½
+/// à 2 temps + ¼ à 4 temps + ⅛ à 8 temps (somme harmonique). Renvoie
+/// `(bpm, score_au_bpm, score_autour)`.
+fn harmonic_refine(
+    pcm: &[f32],
+    channels: u16,
+    rate: u32,
+    start: f64,
+    end: f64,
+    around: f64,
+) -> Option<(f64, f64, f64)> {
+    let ch = channels.max(1) as usize;
+    let rate_f = rate as f64;
+    if rate == 0 || ch == 0 {
+        return None;
+    }
+    let frames = pcm.len() / ch;
+    let f0 = ((start.max(0.0) * rate_f).round() as usize).min(frames);
+    let f1 = ((end.max(0.0) * rate_f).round() as usize).min(frames);
+    if f1 <= f0 {
+        return None;
+    }
+    let hop = ((rate_f * 0.002).round() as usize).max(1);
+    let win = ((rate_f * 0.006).round() as usize).max(hop);
+    // enveloppe glissante sans allouer tout le PCM en f64
+    let mut env = Vec::with_capacity((f1 - f0) / hop + 1);
+    let mut f = f0;
+    while f + win <= f1 {
+        let mut s = 0.0f64;
+        for i in 0..win {
+            let base = (f + i) * ch;
+            for c in 0..ch {
+                let v = pcm[base + c] as f64;
+                s += v * v;
+            }
+        }
+        env.push((s / (win * ch) as f64).sqrt());
+        f += hop;
+    }
+    if env.len() < 50 {
+        return None;
+    }
+    let hop_s = hop as f64 / rate_f;
+    let mut onset = vec![0.0f64; env.len()];
+    let mut prev = (1.0 + env[0] * 20.0).ln();
+    let mut sum = 0.0;
+    for i in 1..env.len() {
+        let cur = (1.0 + env[i] * 20.0).ln();
+        onset[i] = (cur - prev).max(0.0);
+        sum += onset[i];
+        prev = cur;
+    }
+    let mean = sum / onset.len() as f64;
+    for v in &mut onset {
+        *v -= mean;
+    }
+    let energy: f64 = onset.iter().map(|v| v * v).sum();
+    if energy / onset.len() as f64 <= 1e-12 {
+        return None;
+    }
+    let norm = energy / onset.len() as f64;
+    let raw = |period_s: f64| -> f64 {
+        let per = period_s / hop_s;
+        if per < 2.0 || per + 1.0 >= onset.len() as f64 {
+            return 0.0;
+        }
+        let mut acc = 0.0f64;
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i as f64 + per + 1.0 < onset.len() as f64 {
+            let j = i as f64 + per;
+            let j0 = j.floor() as usize;
+            let frac = j - j0 as f64;
+            let b = onset[j0] * (1.0 - frac) + onset[j0 + 1] * frac;
+            acc += onset[i] * b;
+            count += 1;
+            i += 1;
+        }
+        if count == 0 {
+            0.0
+        } else {
+            acc / count as f64 / norm
+        }
+    };
+    let max_period = onset.len() as f64 * hop_s * 0.95;
+    let score = |bpm: f64| -> f64 {
+        let t = 60.0 / bpm;
+        let mut s = raw(t);
+        let mut w = 0.5;
+        for mult in [2.0, 4.0, 8.0] {
+            if t * mult < max_period {
+                s += w * raw(t * mult);
+            }
+            w *= 0.5;
+        }
+        s
+    };
+    let range = (around * 0.02).clamp(1.0, 3.0);
+    let mut best = (f64::NEG_INFINITY, around);
+    // grossier à 0.02 BPM puis fin à 0.002 BPM
+    let mut b = (around - range).max(30.0);
+    let hi = (around + range).min(220.0);
+    while b <= hi {
+        let s = score(b);
+        if s > best.0 {
+            best = (s, b);
+        }
+        b += 0.02;
+    }
+    let center = best.1;
+    let mut b = (center - 0.04).max(30.0);
+    let hi_fine = (center + 0.04).min(220.0);
+    while b <= hi_fine {
+        let s = score(b);
+        if s > best.0 {
+            best = (s, b);
+        }
+        b += 0.002;
+    }
+    if !best.0.is_finite() {
+        return None;
+    }
+    Some((best.1, best.0, score(around)))
 }
 
 #[cfg(test)]

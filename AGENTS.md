@@ -105,7 +105,8 @@ bas.
   trois grands boutons **Catalogue / Téléchargés (N) / Playlist (N)**, la
   recherche multi-mots (Ctrl F), le filtre console, le tri nom / console / date
   et les compteurs n'apparaissent que dans cette colonne (vue Catalogue) ;
-  bouton « rafraîchir » et statistiques dans Téléchargés. **Deux vues séparées**
+  dans Téléchargés, recherche multi-mots dédiée (`cached_query`, Ctrl F) et
+  bouton « rafraîchir ». **Deux vues séparées**
   (`show_tracks`) — la liste **Catalogue / Téléchargés** (lignes dessinées,
   pastille de console colorée stable par console, point vert si l'archive est
   en cache, sélection = barre d'accent ; double-clic → téléchargement,
@@ -119,7 +120,10 @@ bas.
   le bouton **Playlist (N)** y ramène. La colonne numéro de la liste des pistes
   s'élargit au-delà de 99 entrées pour ne pas chevaucher la durée (`num_extra`).
   Dans la vue **Téléchargés**, ouvrir une archive ne bascule **pas** sur
-  Catalogue (vécu 30/12 : « ça me ramène dans le catalogue »). **Au lancement**,
+  Catalogue (vécu 30/12 : « ça me ramène dans le catalogue »). La liste des
+  téléchargés reprend le style du catalogue en **une seule ligne** (pastille de
+  console, titre tronqué, `N pistes · taille` à droite, bouton supprimer /
+  confirmer), avec sa recherche dédiée (`cached_panel`). **Au lancement**,
   si des archives sont déjà extraites, l'application ouvre directement la vue
   **Téléchargés** au lieu du Catalogue.
 - Colonne centrale : **le pad rythmique en permanence** (plus d'onglet
@@ -179,16 +183,23 @@ bas.
   seule (sans l'avant-boucle) ou `Tout` (piste entière), via `pad_source_window`
   et `pad_whole` (demandes user 30/12 : FF8 « boucle juste mais visuellement
   fausse », puis « montre la partie avant la boucle dans la progression »).
-  **USF N64** : `decode::compute_window` tente la détection de période comme
-  les PSF avec un seuil de corrélation fine abaissé à 0,70 (la synthèse N64
-  varie entre passes : Kirby 64 « Boss » plafonne à 0,75 ; boucle 0,47→63,42 s)
-  et **n'accepte la période que si elle couvre ≥ 40 % du rendu** : un motif
-  rythmique court trompe l'enveloppe RMS (DKR « Options, Level Selection » :
-  16 s détectés sur 63 s, la piste se jouait 16 s au lieu de 1:03 → repli sur
-  la longueur du rip). Fossil Canyon : intro 7,65 s puis boucle 73,60 s, affichée
-  sur la progress bar. Quand une fenêtre USF est détectée, la lecture passe sur
-  le PCM (`usf_window` force `natural=false`) car zxtune boucle sur la durée
-  totale du rip (`length/fade`) et non sur la période musicale.
+  **USF N64** : `decode_lib` rend **15 s de plus** que la durée annoncée pour
+  que la vraie boucle (parfois presque toute la piste, ex. DKR « Walrus Cove »
+  79,61 s sur 80 s, « Frosty Village » 102,19 s sur 108 s) se répète avec assez
+  de recouvrement ; la détection travaille sur ce PCM prolongé puis le PCM est
+  retaillé à la durée du rip. `decode::compute_window` utilise
+  `detect_with_score(..., 0.70)` (la synthèse N64 varie entre passes : Kirby 64
+  « Boss » 0,47→63,42 s) et **n'accepte la période que si elle couvre ≥ 40 % de
+  la durée annoncée** et tient dans le PCM retaillé : un motif court trompe
+  l'enveloppe (DKR « Options, Level Selection » : 16 s sur 63 s → repli sur
+  toute la piste ; « Title Theme » : 21 s sur 68 s → idem). Pour les USF,
+  `loopdetect::waveform_fix` recale en plus la période à l'échantillon près et
+  déplace un début de boucle que l'enveloppe RMS aurait posé sur une intro au
+  même motif rythmique. Fossil Canyon : intro 7,65 s puis boucle 73,60 s,
+  affichée sur la progress bar. La détection USF se fait avant le retrait du
+  blanc de tête (Kirby « Boss » échoue après ce glissement de 17 ms), puis la
+  fenêtre est décalée avec le PCM. Quand une fenêtre USF est détectée, la
+  lecture passe sur le PCM (`usf_window` force `natural=false`).
 - **A/B** : deux bords réglables à la souris, mémorisés par piste dans `loops`
   (`db.set_loop_window`) ; le bouton « piste entière » efface la ligne pour que
   le morceau complet redevienne accessible. Les marqueurs A/B brouillons sont
@@ -256,8 +267,12 @@ bas.
   brut, sinon on tordrait un vrai tempo (vécu DKR N64 « Walrus Cove » : 98,15
   → 99,70, score 0,54 → −0,02, découpage qui dérivait d'une seconde) — Yoshi
   SNES « Underground » = 97,66 BPM / 18 mesures, et non 96,95 ni 194 ; mesure
-  sur la boucle seule, pas l'avant-boucle) ; affiché dans un champ
-  éditable (`bpm_scale`, boutons `/2`, `x2`, `auto`) : corriger le tempo
+  sur la boucle seule, pas l'avant-boucle), puis **affinage local** sur une
+  enveloppe glissante 2 ms / 6 ms avec somme harmonique des autocorrélations
+  (1, 2, 4, 8 temps) quand le gain de score est ≥ 15 % : corrige la dérive
+  DKR « Player Select (Taj) » 90,705 → 90,979 BPM (coupes qui glissaient
+  d'un quart de temps sur 42 s) sans toucher Underground / Fossil Field) ;
+  affiché dans un champ éditable (`bpm_scale`, boutons `/2`, `x2`, `auto`) : corriger le tempo
   recalcule la grille de découpe. Un clic gauche (ou touche
   `1-4 / QWER / ASDF / ZXCV` pour les 16 premières) sur un pad :
   - hors mode pad, `Player::pad_enter` démarre la tranche cliquée
@@ -267,9 +282,10 @@ bas.
     l'ordre ; file vide = la dernière tranche se répète. **Mode Mono**
     (`pad_mono`) : chaque appui (clavier ou clic) prend directement la main sur
     la tranche choisie (`Player::pad_mono_take`) par `shared.seek` dans la
-    source en cours (aucun trou), à la même phase rythmique que la tranche
-    précédente, avec aimant sur le temps le plus proche si l'appui est un peu
-    tôt ou tard (± 4,5–10 % d'un temps) pour garder le tempo. **Clic droit**
+    source en cours (aucun trou) et **repart toujours du début de cette
+    tranche** (retrigger ; reporter la phase de la tranche précédente donnait
+    l'impression de « reprendre » au milieu d'un pad quand on revenait dessus,
+    vécu 30/12). **Clic droit**
     sur un pad : `Player::pad_stop` vide la file et met
     la sortie en pause immédiatement (stoppe l'enchaînement ; le pad suivant
     cliqué repart tout de suite). Les pads en attente portent un badge d'ordre,
@@ -513,15 +529,15 @@ et le nombre de tours en quelques centaines de ms.
   `loading_track` est actif, `play_track` et `open_archive` ignorent les clics
   (pas de jobs en double ni de frustration). `Msg::Playing`/`Error`/`Tracks`
   l'effacent.
-- **Boucle des USF/miniusf N64 : naturelle par le moteur live.** Le `[TAG]`
-  y donne `length`/`fade` (repli d'affichage de la sonde), mais la période ne se
-  détecte pas de façon fiable dans le rendu (corrélation max 0,28 sur « World
-  Map ») → `psf::is_n64_usf` exclut ces formats de la branche de détection et
-  `decode` retourne `window = None` ; en boucle, le `LiveStream` laisse le driver
-  N64 boucler seul (mesuré sur « Title Theme » : le flux dépasse `Duration=145 s`,
-  période musicale ~66,8 s). Plus de limite d'écriture WAV cherchable : le shim
-  rend en mémoire. Même chose pour un SPC sans `.m3u` : aucune longueur déclarée,
-  mais le moteur boucle naturellement.
+- **Boucle des USF/miniusf N64 : détectée sur un rendu prolongé de 15 s.** Le
+  `[TAG]` donne `length`/`fade` (durée annoncée), mais le rendu de cette seule
+  durée s'arrête parfois au milieu de la vraie boucle (DKR « Walrus Cove »
+  79,61 s sur 80 s, « Frosty Village » 102,19 s sur 108 s) ; les reprises
+  internes (motifs de 16 s) trompent l'enveloppe sur le premier passage. En
+  rendant 15 s de plus, la vraie période se répète assez pour être mesurée, puis
+  le PCM est retaillé à la durée annoncée (fenêtre refusée si elle dépasse ce
+  PCM ou couvre < 40 % de la durée). Un SPC sans `.m3u` : aucune longueur
+  déclarée, le moteur boucle naturellement.
 - **Blanc numérique de tête de rendu : retiré du PCM** (vécu 21/11 sur FF8
   « Force Your Way », 36 ms ; étendu le 26/11). zxtune écrit **des zéros exacts**
   au début de chaque rendu — la montée en régime de son moteur : mesuré 74,94 ms
