@@ -122,7 +122,9 @@ bas.
   bas), transport (bouton lecture/pause circulaire animé, Début, ±5 s, pastille
   Boucle, A/B/Appliquer, volume, temps écoulé / axe), puis **mélangeur de
   canaux** : un mètre vertical animé par canal + nom (numéro seul au-delà de 8
-  canaux, nom complet en infobulle), clic = couper/réactiver.
+  canaux, nom complet en infobulle), clic = couper/réactiver, bouton
+  « Démuter tout » à gauche (actif dès qu'un canal est coupé) pour remettre le
+  masque à 0 et réactiver tous les canaux d'un coup.
 - **Boucle** : **ON par défaut** (demande user, 30/12/2026 ; elle était OFF
   depuis le 19/11). Fenêtre par défaut =
   A/B enregistrée en base → boucle du format (VGM, GENH) → période détectée

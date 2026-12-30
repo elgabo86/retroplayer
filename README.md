@@ -31,7 +31,8 @@ Standalone repository `elgabo86/retroplayer`: the application and
   (SPC 8 DSPs, PSF 24/48 SPUs, GSF, VGM/libvgm, GME, OpenMPT/XMP, SID, ASAP,
   2SF/SDSF/NCSF…): click a channel strip to cut/re-enable it live during
   playback (zxtune `ChannelsMask` applied on the next tick, no stream cut) and
-  in exports (the export re-renders with the current mask);
+  in exports (the export re-renders with the current mask); a « Démuter tout »
+  button re-enables every muted channel at once;
 - A/B loop window stored in the database (2 ms PCM splice) and PCM fallback for
   vgmstream formats;
 - PSF/USF files are rendered without an end fade (`looped=1` in the engine);

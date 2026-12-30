@@ -1900,8 +1900,22 @@ impl App {
                 .unwrap_or_default();
             let names = self.channel_names.clone();
             let mut toggled: Option<usize> = None;
+            let mut unmute_all = false;
+            let any_muted = self.channel_mask != 0;
             ui.horizontal(|ui| {
                 ui.label(RichText::new("CANAUX").size(9.5).color(theme::MUTED));
+                if ui
+                    .add_enabled(
+                        any_muted,
+                        Button::new(RichText::new("Démuter tout").size(11.0))
+                            .corner_radius(8)
+                            .min_size(Vec2::new(0.0, 22.0)),
+                    )
+                    .on_hover_text("réactive tous les canaux coupés")
+                    .clicked()
+                {
+                    unmute_all = true;
+                }
                 ui.add_space(2.0);
                 let avail = ui.available_width();
                 egui::ScrollArea::horizontal()
@@ -1934,6 +1948,11 @@ impl App {
                         });
                     });
             });
+            if unmute_all {
+                self.channel_mask = 0;
+                let _ = self.player.as_mut().map(|p| p.set_channel_mask(0));
+                self.status = "tous les canaux réactivés".into();
+            }
             if let Some(i) = toggled {
                 let bit = 1u64 << i;
                 self.channel_mask ^= bit;
