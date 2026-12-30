@@ -65,8 +65,14 @@ pub struct Tags {
 /// Le PCM vient de `decode` (libzxtune, une passe `Duration` sans fondu de
 /// sortie) puis de l'encodeur ffmpeg déjà utilisé par les montages — plus de
 /// dépendance au backend MP3 de la CLI zxtune.
-pub fn export(track: &Track, out_dir: &Path, format: Format, tags: &Tags) -> Result<PathBuf> {
-    let decoded = crate::decode::decode(track)?;
+pub fn export(
+    track: &Track,
+    channels_mask: u64,
+    out_dir: &Path,
+    format: Format,
+    tags: &Tags,
+) -> Result<PathBuf> {
+    let decoded = crate::decode::decode_with_mask(track, channels_mask)?;
     let name = if sanitize(&track.title).is_empty() {
         "track".to_string()
     } else {
@@ -89,6 +95,7 @@ pub fn export(track: &Track, out_dir: &Path, format: Format, tags: &Tags) -> Res
 pub fn export_loop(
     track: &Track,
     window: LoopWindow,
+    channels_mask: u64,
     out_dir: &Path,
     format: Format,
     tags: &Tags,
@@ -104,7 +111,7 @@ pub fn export_loop(
     } else {
         format!("{base} (boucle)")
     };
-    export_segments(track, &[(start, end)], out_dir, format, tags, &name)
+    export_segments(track, &[(start, end)], channels_mask, out_dir, format, tags, &name)
 }
 
 /// Exporte une **suite** de tranches `[start, end]` d'une piste en un seul
@@ -117,6 +124,7 @@ pub fn export_loop(
 pub fn export_segments(
     track: &Track,
     spans: &[(f64, f64)],
+    channels_mask: u64,
     out_dir: &Path,
     format: Format,
     tags: &Tags,
@@ -125,7 +133,7 @@ pub fn export_segments(
     if spans.is_empty() {
         bail!("aucun segment à exporter");
     }
-    let decoded = crate::decode::decode(track)?;
+    let decoded = crate::decode::decode_with_mask(track, channels_mask)?;
     let ch = decoded.channels.max(1) as usize;
     let fps = decoded.rate as f64 * ch as f64;
     let head = crate::decode::head_silence(&decoded.pcm, ch, decoded.rate);
@@ -385,6 +393,7 @@ mod tests {
         let r = export_loop(
             &track,
             LoopWindow { start: 5.0, end: 5.0 },
+            0,
             Path::new("/tmp"),
             Format::Flac,
             &Tags::default(),

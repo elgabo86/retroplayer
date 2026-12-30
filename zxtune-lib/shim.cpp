@@ -1,5 +1,6 @@
 // C API embarquée pour RetroPlayer : rendu continu d'un module zxtune.
 #include "core/additional_files_resolve.h"
+#include "core/parameters.h"
 #include "core/plugin_attrs.h"
 #include "core/service.h"
 #include "binary/container_factories.h"
@@ -234,6 +235,18 @@ ZX_EXPORT void zx_player_set_looped(ZxPlayer* player, int on)
   }
   const std::lock_guard lock(player->lock);
   Parameters::Set<Parameters::ZXTune::Sound::Looped>(*player->local, on != 0);
+}
+
+// Masque de canaux (bit N à 1 = canal N coupé), au format zxtune
+// `ChannelsMask` : le renderer l'applique au tick suivant, sans reset.
+ZX_EXPORT void zx_player_set_channels_mask(ZxPlayer* player, uint64_t mask)
+{
+  if (!player)
+  {
+    return;
+  }
+  const std::lock_guard lock(player->lock);
+  Parameters::Set<Parameters::ZXTune::Core::ChannelsMask>(*player->local, mask);
 }
 
 ZX_EXPORT void zx_player_set_int(ZxPlayer* player, const char* key, int64_t val)

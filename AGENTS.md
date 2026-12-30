@@ -76,8 +76,10 @@ bougent pas ; les nouveaux vont dans `~/Musique/RetroPlayer/`.
   `vgmstream`).
 - `crates/gui` — binaire `retroplayer`, egui/eframe **Wayland natif** (`eframe`
   avec la seule fonctionnalité `wayland` : la règle de la maison interdit X11, et
-  un client XWayland n'est qu'un `WM_CLASS` pour KWin). Une seule fenêtre, un
-  seul fichier `main.rs`.
+  un client XWayland n'est qu'un `WM_CLASS` pour KWin). Une seule fenêtre :
+  `main.rs` (état, panneaux, jobs), `theme.rs` (palette sombre + style),
+  `widgets.rs` (waveform/timeline, transport, pastilles, mètres de canaux,
+  égaliseur/spinner), `meter.rs` (visualiseur par canal en tâche de fond).
 - `zxtune-lib/` — sources du shim (`shim.cpp`, `Makefile`) copiées dans l'arbre
   zxtune par `scripts/build-zxtune-lib` ; la lib compilée se pose sur le poste en
   `~/.cache/retroplayer/bin/libretrozxtune.so` (ou via
@@ -88,13 +90,36 @@ bougent pas ; les nouveaux vont dans `~/Musique/RetroPlayer/`.
 
 ## Interface (ce que l'utilisateur voit)
 
-- Deux vues : **Catalogue** (toute la base joshw.info) et **Téléchargés**
-  (archives déjà extraites, supprimables). Recherche multi-mots, filtre par
-  console, tri nom / console / date.
-- Double-clic sur une archive → téléchargement, extraction, liste des pistes.
-  Clic sur une piste → décodage puis lecture.
-- Lecteur : lecture/pause, position (seek), volume, boucle, piste précédente /
-  suivante, état du titre et de la boucle retenue.
+Refonte complète du 30/12/2026 (demande user : « pas très dynamique et réactive
+cette interface, refait là entièrement comme un pro ») : thème sombre soigné
+(`theme.rs`, palette `#0b0e14`/`#111620`/accent bleu/ambre pour la boucle),
+cartes et pastilles arrondies, transitions animées, trois colonnes + lecteur en
+bas.
+
+- Barre supérieure : marque, onglets **Catalogue** / **Téléchargés** (badge du
+  nombre d'archives en cache), recherche multi-mots (Ctrl F), filtre console,
+  tri nom / console / date, bouton « Mettre à jour ».
+- Liste de gauche : lignes dessinées (pastille de console colorée stable par
+  console, point vert si l'archive est en cache), sélection = barre d'accent ;
+  double-clic → téléchargement, extraction, liste des pistes.
+- Colonne centrale : en-tête de l'archive dont les pistes sont affichées
+  (`tracks_entry`, pas la sélection de gauche), compositeur/album/tags,
+  mini-égaliseur animé sur la piste en lecture, et **spinner + ligne ambrée**
+  pendant le chargement d'une piste (`loading_track`) : le clic suivant est
+  ignoré pendant qu'elle charge, et le lecteur affiche « Chargement · titre »
+  avec une barre indéterminée (demande user 30/12 : ne pas frustrer l'utilisateur
+  qui reclique).
+- Détails (droite) : fiche de l'archive sélectionnée à gauche (pastille console,
+  date, tags, fichier/URL, statut cache + suppression), export (format MP3 VBR /
+  FLAC, dossier cible, boutons « Exporter la piste » / « Exporter la boucle »,
+  mention des canaux coupés exclus de l'export), raccourcis clavier.
+- Lecteur (bas) : titre + archive réellement en lecture (`playing_title` /
+  `playing_archive`, conservés même si une autre archive est ouverte pendant la
+  lecture), info boucle/tour, **barre de progression waveform** (voir plus
+  bas), transport (bouton lecture/pause circulaire animé, Début, ±5 s, pastille
+  Boucle, A/B/Appliquer, volume, temps écoulé / axe), puis **mélangeur de
+  canaux** : un mètre vertical animé par canal + nom (numéro seul au-delà de 8
+  canaux, nom complet en infobulle), clic = couper/réactiver.
 - **Boucle** : **ON par défaut** (demande user, 30/12/2026 ; elle était OFF
   depuis le 19/11). Fenêtre par défaut =
   A/B enregistrée en base → boucle du format (VGM, GENH) → période détectée
@@ -108,16 +133,39 @@ bougent pas ; les nouveaux vont dans `~/Musique/RetroPlayer/`.
   croisé de 2 ms (voir plus bas).
 - **A/B** : deux bords réglables à la souris, mémorisés par piste dans `loops`
   (`db.set_loop_window`) ; le bouton « piste entière » efface la ligne pour que
-  le morceau complet redevienne accessible.
-- **Barre de progression** : axe = piste entière (ou sa durée réelle), fenêtre
-  de boucle surlignée ; le curseur revient au **début de la boucle** (pas à 0)
-  à chaque tour et le libellé indique le numéro de tour. Le clic sur la barre
-  seek en absolu (intro incluse).
+  le morceau complet redevienne accessible. Les marqueurs A/B brouillons sont
+  dessinés sur la timeline.
+- **Barre de progression** (`widgets::timeline`) : axe = piste entière (ou sa
+  durée réelle `axis_end` pour un rendu zxtune plus long qu'un NSF/SPC/GBS),
+  **waveform** en 560 colonnes normalisée sur le pic (`waveform_peaks`),
+  région de boucle teintée en ambre avec poignées et liserés, barres jouées en
+  bleu accent, marqueurs A/B, tête de lecture avec halo, bulle de temps au
+  survol (centièmes), clic/glisser = seek absolu. Le curseur revient au
+  **début de la boucle** (pas à 0) à chaque tour et le libellé indique le numéro
+  de tour.
+- **Canaux** : pour les formats dont zxtune expose `ChannelsNames` (SPC 8 DSP,
+  PSF 24/48 SPU, GSF 6, VGM/libvgm, GME, OpenMPT/XMP, SID, ASAP, 2SF/SDSF/NCSF…),
+  un clic sur un canal bascule son bit dans `ChannelsMask` (bit à 1 = muet). En
+  flux live zxtune (`Player::set_channel_mask` → `zx_player_set_channels_mask`
+  → `Parameters::Set<ChannelsMask>` sur le conteneur local du renderer), le
+  changement s'applique **en direct** au tick suivant sans couper le flux. En
+  mode PCM (A/B manuel, vgmstream), le masque est mémorisé pour le prochain
+  flux live et l'export. Le masque est remis à 0 à chaque nouveau morceau.
+- **Visualiseur par canal** (`meter::ChannelMeter`) : un thread dédié ouvre le
+  même module avec N renderers zxtune solo (`ChannelsMask = !(1<<i)`), suit la
+  position absolue de lecture (`Player::position_abs`, cible -1 en pause) et
+  publie un niveau crête lissé 0..1 par canal toutes les 36 ms ; attaque
+  immédiate, relâchement ×0,78. Les renderers sont créés dans le thread (jamais
+  de gel de la GUI) ; un décalage > 140 ms (seek, boucle PCM) resynchronise par
+  `seek_ms`. Les canaux coupés gardent leur mètre actif en gris.
 - Export : dossier cible (dossier Musique XDG + `RetroPlayer`), MP3 (VBR
   `-q:a 0` ou CBR 320) ou FLAC via ffmpeg, tagué titre / compositeur / album.
   Deux boutons : **piste** (rendu complet) et **boucle** (fenêtre active
   détectée/format/A/B, suffixe ` (boucle)` dans le fichier) pour un fichier qui
-  se répète proprement.
+  se répète proprement. Les deux appliquent le **masque de canaux courant** :
+  `convert::export` / `export_loop` / `export_segments` prennent `channels_mask`
+  et passent par `decode_with_mask` (cache RAM clé = hash + `:m<masque>`), le
+  rendu refait avec le masque avant ffmpeg.
 
 ## Build / test
 
@@ -245,10 +293,12 @@ et le nombre de tours en quelques centaines de ms.
   jamais `None`. Pour un module zxtune sans A/B (`natural`), `set_looping(true)`
   démarre le `LiveStream` ; `set_looping(false)` et `set_window()` rebasculent
   sur le PCM à la position courante (l'A/B explicite reste un choix utilisateur).
-- En boucle, l'UI affiche la **durée du cycle** (la fenêtre) ou, à défaut, la durée
-  de la piste : zxtune rend 3 min fixes pour un NSF de 1:55, et la barre suit le cycle
-  pour que le curseur warp au point de reprise. Le libellé rappelle la durée totale de
-  la piste quand le rendu contient plusieurs tours.
+- En boucle, l'axe de la barre est la **piste entière** (ou sa durée réelle :
+  zxtune rend 3 min fixes pour un NSF de 1:55 → `axis_end`), jamais le zoom sur
+  la fenêtre de boucle. La fenêtre est surlignée en ambre et le curseur revient
+  au **début de la boucle** à chaque tour ; le libellé rappelle la durée totale
+  de la piste quand le rendu contient plusieurs tours. La waveform
+  (`waveform_peaks`, 560 colonnes) est calculée sur `axis_end` au chargement.
 - Piste entière : un A/B « appliquer » est écrit dans `loops` et revient **à chaque
   lecture** de la piste ; sans le bouton « piste entière » (qui supprime la ligne
   `loops`), le morceau complet n'est plus accessible (demande user, 21/11).
@@ -311,6 +361,37 @@ et le nombre de tours en quelques centaines de ms.
   de fois (`total / P > 8`) est un motif, pas la boucle, et est écarté. L'analyse est
   refaite à chaque décodage (elle vit dans l'entrée du cache mémoire) : pas de fichier
   annexe à versionner.
+- **Masque de canaux : bien celui de zxtune, jamais inversé.** `ChannelsMask`
+  a un bit à 1 pour **couper** un canal (`zxtune-qt` coche le bouton quand
+  `0 == State & (1<<idx)`). Le shim ajoute `zx_player_set_channels_mask` qui
+  écrit `Parameters::ZXTune::Core::ChannelsMask` dans le conteneur local du
+  player : les renderers zxtune (`spc.cpp`, `psf.cpp`, `gsf.cpp`, libvgm, gme,
+  openmpt…) le relisent via leur `TrackingHelper` au tick suivant, donc un
+  changement en cours de lecture s'applique sans reset ni coupure. Le
+  shim/SONAME locale doit être recompilé (`make -C /tmp/opencode/zxtune/apps/retro-shim`
+  puis copie dans `~/.cache/retroplayer/bin/libretrozxtune.so`) sinon
+  `dlopen` échoue sur le symbole manquant : vérifier avec `nm -D`.
+  Les SPC n'exposent leurs canaux que si `ChannelsNames` est présent (contrat
+  zxtune) ; ne pas afficher le mélangeur pour vgmstream (liste vide).
+- **Visualiseur par canal : renderers solo, pas d'analyse du mix stéréo.** Le
+  mix est déjà sommé en 2 canaux par le moteur ; impossible de séparer les voix
+  a posteriori. On ouvre donc un renderer par canal avec tous les autres
+  mutés. Attention : un canal peut être muet sur les premières secondes (Kamek
+  SPC : DSP 1 ne s'entend qu'après ~4 s) — un mètre à zéro au début est normal.
+- **Toujours distinguer la sélection de gauche et l'archive dont la liste de
+  pistes est affichée** (`selected` vs `tracks_entry`). Vécu 30/12 : un simple
+  clic à gauche sur un soundtrack non téléchargé, puis un clic sur une piste de
+  la liste en cours, déclenchait le téléchargement de l'archive sélectionnée à
+  gauche (et jouait le même numéro de piste chez elle). `play_track`,
+  l'export, l'application A/B, la sonde de durées et l'en-tête central lisent
+  `tracks_entry` ; `selected` ne sert qu'à la fiche détails. Les messages
+  `Tracks`/`Playing` renvoient l'`Entry` pour resynchroniser.
+- **Chargement visible et clic unique** : `play_track` pose `loading_track`,
+  affiche un spinner dans la ligne de la piste, un spinner + « Chargement ·
+  titre » dans le lecteur et une barre indéterminée ambrée ; tant que
+  `loading_track` est actif, `play_track` et `open_archive` ignorent les clics
+  (pas de jobs en double ni de frustration). `Msg::Playing`/`Error`/`Tracks`
+  l'effacent.
 - **Boucle des USF/miniusf N64 : naturelle par le moteur live.** Le `[TAG]`
   y donne `length`/`fade` (repli d'affichage de la sonde), mais la période ne se
   détecte pas de façon fiable dans le rendu (corrélation max 0,28 sur « World
@@ -348,8 +429,8 @@ et le nombre de tours en quelques centaines de ms.
   Plus long (10 ms) = on mélange la fin de phrase et l'attaque suivante → flam audible
   (« quelques ms de décalage », vécu 20/11) ; plus court = la marche de la couture
   s'entend comme un clic (vécu 20/11, « mini coupe » sans fondu).
-- Export : `convert::export` passe par `decode` (libzxtune, une passe sans
-  fondu) puis `export_pcm`/`ffmpeg` (stdin f32le, `libmp3lame -q:a 0` ou
+- Export : `convert::export` passe par `decode_with_mask` (libzxtune, une passe
+  sans fondu ; masque de canaux inclus) puis `export_pcm`/`ffmpeg` (stdin f32le, `libmp3lame -q:a 0` ou
   `-b:a 320k`, `flac -compression_level 8`), tags écrits avec `lofty`. Plus de
   backend MP3/FLAC de zxtune ni de fichier temporaire pour les virgules : le nom
   final est sanitizé et ffmpeg écrit directement la cible (déduplication
@@ -359,8 +440,9 @@ et le nombre de tours en quelques centaines de ms.
   coder un nom en dur : sur ce poste c'est `~/Musique`, **sans « s »** (vécu 21/11).
   Sous-dossier `RetroPlayer`.
 - egui 0.37 : `weak_text_alpha` vaut 0,6 par défaut, illisible sur les libellés
-  11,5 px en thème sombre → passé à 0,78 dans `style()` (constaté 19/11, à
-  revérifier à la prochaine version).
+  11,5 px en thème sombre → passé à 0,86 dans `theme::install` (constaté 19/11,
+  à revérifier à la prochaine version). Le thème surcharge les deux palettes
+  via `all_styles_mut`, sinon un bureau clair écrase la palette sombre.
 
 ## État
 
@@ -369,9 +451,12 @@ filtre par console, mise à jour joshw.info, téléchargement/extraction avec ca
 listé et supprimable (vue « Téléchargés »), pistes `.m3u`, lecture
 (pause/seek/position/volume), décodage/probe par `libretrozxtune.so` en process,
 boucle naturelle live (SPC/PSF/USF/NSF/GBS…) + A/B en base, boucle ON par défaut,
-barre de progression par piste avec fenêtre surlignée, détection de période dans
-le rendu, cache audio en RAM, export MP3/FLAC taggé par ffmpeg (piste entière ou
-boucle active), repli `vgmstream-cli`, icône, publication OCI
+barre de progression waveform par piste avec fenêtre surlignée et bulle au
+survol, détection de période dans le rendu, cache audio en RAM, export MP3/FLAC
+taggé par ffmpeg (piste entière ou boucle active) avec canaux coupés, muting
+dynamique par canal (SPC/PSF/GSF/VGM…) et visualiseur de niveaux par canal,
+interface sombre redessinée (pastilles console, cartes, animations, spinners
+de chargement), repli `vgmstream-cli`, icône, publication OCI
 `ghcr.io/elgabo86/retroplayer`.
 
 À faire : export « intro + N boucles + fondu », lecture des `.psf2`/`.ss2` non

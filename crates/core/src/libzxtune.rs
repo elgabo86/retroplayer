@@ -43,6 +43,7 @@ type PlayerFree = unsafe extern "C" fn(*mut ZxPlayer);
 type PlayerRender = unsafe extern "C" fn(*mut ZxPlayer, c_int, *mut i16) -> c_int;
 type PlayerSeek = unsafe extern "C" fn(*mut ZxPlayer, i64);
 type PlayerSetLooped = unsafe extern "C" fn(*mut ZxPlayer, c_int);
+type PlayerSetChannelsMask = unsafe extern "C" fn(*mut ZxPlayer, u64);
 type PlayerSetInt = unsafe extern "C" fn(*mut ZxPlayer, *const c_char, i64);
 
 struct Api {
@@ -59,6 +60,7 @@ struct Api {
     player_render: PlayerRender,
     player_seek: PlayerSeek,
     player_set_looped: PlayerSetLooped,
+    player_set_channels_mask: PlayerSetChannelsMask,
     player_set_int: PlayerSetInt,
 }
 
@@ -167,6 +169,7 @@ fn api() -> Result<&'static Api, String> {
             player_render: sym!("zx_player_render", PlayerRender),
             player_seek: sym!("zx_player_seek", PlayerSeek),
             player_set_looped: sym!("zx_player_set_looped", PlayerSetLooped),
+            player_set_channels_mask: sym!("zx_player_set_channels_mask", PlayerSetChannelsMask),
             player_set_int: sym!("zx_player_set_int", PlayerSetInt),
         };
         Ok(api)
@@ -239,6 +242,19 @@ impl Module {
         unsafe { (self.api.module_loop_duration_ms)(self.ptr) }
     }
 
+    /// Noms des canaux audio (attribut zxtune `ChannelsNames`, un par ligne).
+    /// Vide si le format/lecteur ne gère pas le masque de canaux.
+    pub fn channels(&self) -> Vec<String> {
+        self.property("ChannelsNames")
+            .map(|s| {
+                s.lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn property(&self, name: &str) -> Option<String> {
         let cname = CString::new(name).ok()?;
         unsafe {
@@ -302,6 +318,12 @@ impl Player {
 
     pub fn set_looped(&self, on: bool) {
         unsafe { (self.api.player_set_looped)(self.ptr, on as c_int) };
+    }
+
+    /// Coupe les canaux dont le bit est à 1 dans `mask` (bit 0 = premier canal
+    /// de `Module::channels()`). Appliqué au tick suivant, lecture en cours incluse.
+    pub fn set_channels_mask(&self, mask: u64) {
+        unsafe { (self.api.player_set_channels_mask)(self.ptr, mask) };
     }
 
     pub fn set_int(&self, key: &str, val: i64) {

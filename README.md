@@ -21,8 +21,17 @@ Standalone repository `elgabo86/retroplayer`: the application and
   PSF, USF, NSF, GBS…), like zxtune-qt; the displayed window (detected from the
   rendered audio for SPC/PSF, from VGM/GENH headers, or refined from `.m3u`) is
   used for the UI, seeking and export;
-- progress bar over the whole track with the loop window highlighted: the cursor
-  returns to the loop start (not to 0) and shows the loop count;
+- modern dark interface: console-coloured archive list, cards, animated
+  transport button, loading spinners on track click (extra clicks ignored while
+  loading), details/export sidebar and keyboard shortcuts;
+- waveform progress bar over the whole track with the loop region highlighted
+  (handles, A/B markers, playhead halo, hover time bubble, click/drag seeking):
+  the cursor returns to the loop start (not to 0) and shows the loop count;
+- **per-channel mute and level meters** for formats exposing zxtune channels
+  (SPC 8 DSPs, PSF 24/48 SPUs, GSF, VGM/libvgm, GME, OpenMPT/XMP, SID, ASAP,
+  2SF/SDSF/NCSF…): click a channel strip to cut/re-enable it live during
+  playback (zxtune `ChannelsMask` applied on the next tick, no stream cut) and
+  in exports (the export re-renders with the current mask);
 - A/B loop window stored in the database (2 ms PCM splice) and PCM fallback for
   vgmstream formats;
 - PSF/USF files are rendered without an end fade (`looped=1` in the engine);
@@ -31,7 +40,10 @@ Standalone repository `elgabo86/retroplayer`: the application and
   points from the file;
 - MP3 export (VBR `-q:a 0` or CBR 320) or FLAC through ffmpeg, tagged (title /
   composer / album): **full track** or **active loop** (a file that repeats
-  cleanly, with a ` (boucle)` suffix).
+  cleanly, with a ` (boucle)` suffix), with muted channels excluded;
+- clicking an archive on the left no longer downloads it when you click a track
+  from the playlist currently shown (the loaded archive is tracked separately
+  from the left selection).
 
 ## Dependencies
 

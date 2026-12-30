@@ -21,6 +21,9 @@ pub struct Decoded {
     /// Vrai si le module a été ouvert par libzxtune : la lecture bouclée peut
     /// alors laisser le moteur tourner en continu (boucle naturelle).
     pub streamable: bool,
+    /// Noms des canaux audio (zxtune `ChannelsNames`) pour le muting et le
+    /// visualiseur ; vide pour vgmstream ou les formats sans canaux.
+    pub channels_names: Vec<String>,
 }
 
 /// Décode une piste (libzxtune en process, ou vgmstream), avec cache **en
@@ -34,11 +37,23 @@ pub struct Decoded {
 /// nul : rejouer une piste redécode en ~1 s, et l'analyse de boucle reste,
 /// elle, dans l'entrée mémoire.
 pub fn decode(track: &Track) -> Result<Decoded> {
-    let key = crate::util::hash_path(&track.file, track.subsong as u64);
+    decode_with_mask(track, 0)
+}
+
+/// Comme `decode`, mais avec des canaux coupés (masque zxtune : bit à 1 =
+/// muet). Le rendu est refait avec le masque — le cache RAM distingue les
+/// variantes par le masque.
+pub fn decode_with_mask(track: &Track, channels_mask: u64) -> Result<Decoded> {
+    let base = crate::util::hash_path(&track.file, track.subsong as u64);
+    let key = if channels_mask == 0 {
+        base
+    } else {
+        format!("{base}:m{channels_mask:016x}")
+    };
     if let Some(d) = ram_get(&key) {
         return Ok(d);
     }
-    let d = decode_uncached(track)?;
+    let d = decode_uncached(track, channels_mask)?;
     ram_put(key, d.clone());
     Ok(d)
 }
@@ -159,7 +174,7 @@ pub fn clear_ram_cache() {
     }
 }
 
-fn decode_uncached(track: &Track) -> Result<Decoded> {
+fn decode_uncached(track: &Track, channels_mask: u64) -> Result<Decoded> {
     // formats que zxtune ne lit pas bien (.txtp, .fsb, .bfstm…) : vgmstream
     // donne en plus les points de boucle exacts du format. S'il échoue (codec
     // absent de la compilation, conteneur exotique), on retombe sur zxtune.
@@ -171,7 +186,7 @@ fn decode_uncached(track: &Track) -> Result<Decoded> {
             }
         }
     }
-    match decode_lib(track) {
+    match decode_lib(track, channels_mask) {
         Ok(d) => Ok(d),
         Err(e) => {
             if let Some(bin) = crate::vgmstream::binary() {
@@ -190,9 +205,10 @@ fn decode_uncached(track: &Track) -> Result<Decoded> {
 /// s'arrête pas et n'applique pas le fondu de fin (comme zxtune-qt en boucle)
 /// ; on coupe nous-mêmes à `Duration`. Le PCM vient directement du moteur,
 /// sans WAV temporaire ni processus externe.
-fn decode_lib(track: &Track) -> Result<Decoded> {
+fn decode_lib(track: &Track, channels_mask: u64) -> Result<Decoded> {
     let module = crate::libzxtune::Module::open(&track.file, track.subsong)
         .map_err(|e| anyhow::anyhow!("zxtune n'a pas ouvert {} : {e}", track.file.display()))?;
+    let channels_names = module.channels();
     let dur_ms = module.duration_ms();
     if dur_ms <= 0 {
         bail!(
@@ -204,6 +220,9 @@ fn decode_lib(track: &Track) -> Result<Decoded> {
     let player = crate::libzxtune::Player::new(&module, rate)
         .map_err(|e| anyhow::anyhow!("création du lecteur zxtune : {e}"))?;
     player.set_looped(true);
+    if channels_mask != 0 {
+        player.set_channels_mask(channels_mask);
+    }
     let frames_total = ((dur_ms as f64 / 1000.0) * rate as f64).round() as usize;
     let channel_count = 2usize;
     let mut pcm: Vec<f32> = Vec::with_capacity(frames_total * channel_count);
@@ -257,6 +276,7 @@ fn decode_lib(track: &Track) -> Result<Decoded> {
         window,
         window_passes,
         streamable: true,
+        channels_names,
     })
 }
 
@@ -430,6 +450,7 @@ fn decode_vgmstream(bin: &Path, track: &Track) -> Result<Decoded> {
         window,
         window_passes: passes,
         streamable: false,
+        channels_names: Vec::new(),
     })
 }
 
@@ -562,6 +583,7 @@ mod tests {
             window: None,
             window_passes: None,
             streamable: false,
+            channels_names: Vec::new(),
         }
     }
 

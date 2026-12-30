@@ -416,10 +416,14 @@ impl LiveStream {
         subsong: u32,
         rate: u32,
         start_secs: f64,
+        channel_mask: u64,
     ) -> Result<Self, String> {
         let module = Arc::new(crate::libzxtune::Module::open(file, subsong)?);
         let player = crate::libzxtune::Player::new(&module, rate)?;
         player.set_looped(true);
+        if channel_mask != 0 {
+            player.set_channels_mask(channel_mask);
+        }
         let start_frames = (start_secs.max(0.0) * rate as f64).round() as u64;
         if start_frames > 0 {
             player.seek_ms((start_frames as f64 * 1000.0 / rate as f64).round() as i64);
@@ -506,6 +510,14 @@ impl LiveStream {
         LiveSource::new(self.shared.clone())
     }
 
+    /// Applique un masque de canaux au moteur zxtune vivant : effectif au
+    /// tick suivant (aucune coupure du flux).
+    fn set_channels_mask(&self, mask: u64) {
+        if let Ok(p) = self.player.lock() {
+            p.set_channels_mask(mask);
+        }
+    }
+
     fn seek(&self, secs: f64) {
         let target_frames = (secs.max(0.0) * self.shared.rate as f64).round() as u64;
         let ms = (secs.max(0.0) * 1000.0).round() as i64;
@@ -568,6 +580,9 @@ pub struct Player {
     natural: bool,
     /// Flux continu zxtune actif (mode boucle naturelle).
     live: Option<LiveStream>,
+    /// Masque de canaux zxtune (bit N à 1 = canal coupé), appliqué au flux
+    /// continu et réutilisé à chaque bascule sur le flux zxtune.
+    channel_mask: u64,
 }
 
 impl Player {
@@ -589,6 +604,7 @@ impl Player {
             stream_spec: None,
             natural: false,
             live: None,
+            channel_mask: 0,
         })
     }
 
@@ -609,6 +625,7 @@ impl Player {
     ) {
         self.stop_live();
         self.sink.stop();
+        self.channel_mask = 0;
         self.stream_spec = stream;
         self.natural = natural;
         self.channels = channels;
@@ -670,7 +687,7 @@ impl Player {
             return false;
         };
         let secs = secs.clamp(0.0, self.total.max(0.0));
-        match LiveStream::start(&file, subsong, self.rate, secs) {
+        match LiveStream::start(&file, subsong, self.rate, secs, self.channel_mask) {
             Ok(live) => {
                 self.sink.stop();
                 let source = live.source();
@@ -1118,6 +1135,25 @@ impl Player {
         self.looping
     }
 
+    /// Coupe les canaux dont le bit est à 1. En flux continu zxtune, le
+    /// changement s'applique en direct au moteur ; en mode PCM (A/B manuel,
+    /// vgmstream), le masque est mémorisé et s'appliquera à la prochaine
+    /// bascule sur le flux zxtune et aux exports. Renvoie vrai si appliqué
+    /// immédiatement.
+    pub fn set_channel_mask(&mut self, mask: u64) -> bool {
+        self.channel_mask = mask;
+        if let Some(live) = &self.live {
+            live.set_channels_mask(mask);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn channel_mask(&self) -> u64 {
+        self.channel_mask
+    }
+
     pub fn set_volume(&mut self, v: f32) {
         self.volume = v.clamp(0.0, 1.5);
         self.sink.set_volume(self.volume);
@@ -1554,7 +1590,7 @@ mod tests {
         if !path.exists() {
             return;
         }
-        let mut live = LiveStream::start(&path, 1, 44_100, 0.0).expect("ouverture libzxtune");
+        let mut live = LiveStream::start(&path, 1, 44_100, 0.0, 0).expect("ouverture libzxtune");
         let mut src = live.source();
         // au-delà de 30 s (durée déclarée de Kamek's Theme) : le moteur ne
         // doit jamais s'arrêter en boucle naturelle
