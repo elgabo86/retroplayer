@@ -1,106 +1,109 @@
 # RetroPlayer (Rust + egui)
 
-Navigateur et lecteur de bandes-son rétro (joshw.info) avec lecture réelle et
-boucle « comme dans le jeu ».
+Retro game soundtrack browser and player (joshw.info) with real playback and
+"like in the game" looping.
 
-Dépôt standalone `elgabo86/retroplayer` : l'application et `libretrozxtune.so`
-sont compilées et publiées ici en image OCI
-(`ghcr.io/elgabo86/retroplayer:latest`) ; l'image Gablue la copie par
-`COPY --from` (aucune compilation RetroPlayer/zxtune dans les variantes Gablue).
-Le `.desktop` et l'icône installés restent dans le dépôt Gablue.
+Standalone repository `elgabo86/retroplayer`: the application and
+`libretrozxtune.so` are built and published here as an OCI image
+(`ghcr.io/elgabo86/retroplayer:latest`); the Gablue image copies it with
+`COPY --from` (no RetroPlayer/zxtune build in any Gablue variant). The installed
+`.desktop` file and icon stay in the Gablue repository.
 
-## Ce que fait cette version
+## What this version does
 
-- recherche dans 39 000+ archives (base SQLite existante réutilisée) ;
-- téléchargement + extraction 7z (pur Rust) et lecture des `.m3u` de joshw.info,
-  donc les **vrais titres de pistes** (au lieu du nom de l'archive) ;
-- lecture par `rodio` sur le PCM rendu **en process** par `libretrozxtune.so`
-  (zxtune + shim C : plus de CLI, plus de WAV temporaire) ;
-- **boucle ON par défaut** ; boucle naturelle en flux continu pour les modules
-  zxtune : le moteur reste vivant et le driver émulé boucle seul (SPC, PSF, USF,
-  NSF, GBS…), comme zxtune-qt ; la fenêtre affichée (détectée dans le rendu pour
-  SPC/PSF, en-tête VGM/GENH, `.m3u` recalé) sert à l'interface, au seek et à
-  l'export ;
-- barre de progression sur la piste entière avec la fenêtre de boucle
-  surlignée : le curseur revient au début de la boucle (pas à 0) et indique le
-  numéro de tour ;
-- fenêtre A/B enregistrée en base (raccord PCM de 2 ms) et repli PCM pour les
-  formats vgmstream ;
-- les fichiers PSF/USF sont rendus sans fondu de fin (`looped=1` dans le moteur) ;
-- repli sur `vgmstream-cli` (fourni par l'image Gablue) pour les formats que
-  zxtune ne lit pas (`.txtp`, `.vgmstream`, `.ss2`, `.ast`…), avec les points de
-  boucle exacts du fichier ;
-- export MP3 (VBR `-q:a 0` ou CBR 320) ou FLAC par ffmpeg, tagué (titre /
-  compositeur / album) : **piste entière** ou **boucle active** (fichier qui se
-  répète proprement, suffixe ` (boucle)`).
+- searches 39,000+ archives (the existing SQLite database is reused);
+- downloads and extracts 7z archives (pure Rust) and reads joshw.info `.m3u`
+  playlists, so you get the **real track titles** (instead of the archive name);
+- playback through `rodio` of PCM rendered **in process** by
+  `libretrozxtune.so` (zxtune + C shim: no CLI, no temporary WAV);
+- **looping ON by default**; natural loop as a continuous stream for zxtune
+  modules: the engine stays alive and the emulated driver loops by itself (SPC,
+  PSF, USF, NSF, GBS…), like zxtune-qt; the displayed window (detected from the
+  rendered audio for SPC/PSF, from VGM/GENH headers, or refined from `.m3u`) is
+  used for the UI, seeking and export;
+- progress bar over the whole track with the loop window highlighted: the cursor
+  returns to the loop start (not to 0) and shows the loop count;
+- A/B loop window stored in the database (2 ms PCM splice) and PCM fallback for
+  vgmstream formats;
+- PSF/USF files are rendered without an end fade (`looped=1` in the engine);
+- fallback to `vgmstream-cli` (shipped by the Gablue image) for formats zxtune
+  cannot read (`.txtp`, `.vgmstream`, `.ss2`, `.ast`…), with the exact loop
+  points from the file;
+- MP3 export (VBR `-q:a 0` or CBR 320) or FLAC through ffmpeg, tagged (title /
+  composer / album): **full track** or **active loop** (a file that repeats
+  cleanly, with a ` (boucle)` suffix).
 
-## Dépendances
+## Dependencies
 
-- `libretrozxtune.so` : compilée dans `Containerfile` (`zxtune-lib/` +
-  `scripts/build-zxtune-lib`) et fournie par l'image OCI en `/usr/lib64/`. En
-  dev : `~/.cache/retroplayer/bin/libretrozxtune.so` ou `$RETROPLAYER_ZXTUNE_LIB`.
-- `vgmstream-cli` (fourni par l'image Gablue) pour les conteneurs que zxtune ne
-  lit pas : `.txtp`, `.fsb`, `.bfstm`, `.btsnd`, `.hca`, `.at3`, `.ast`…
-  (`$VGMSTREAM` pour en imposer un).
-- ffmpeg pour l'export ; `libdl` (glibc) pour charger `libretrozxtune.so`.
-- Pour compiler : `cargo` + les en-têtes ALSA (fournis par `brew install alsa-lib`,
-  utilisés seulement à la compilation ; la libALSA du système est liée).
+- `libretrozxtune.so`: built in `Containerfile` (`zxtune-lib/` +
+  `scripts/build-zxtune-lib`) and shipped by the OCI image in `/usr/lib64/`. In
+  development: `~/.cache/retroplayer/bin/libretrozxtune.so` or
+  `$RETROPLAYER_ZXTUNE_LIB`.
+- `vgmstream-cli` (shipped by the Gablue image) for containers zxtune cannot
+  read: `.txtp`, `.fsb`, `.bfstm`, `.btsnd`, `.hca`, `.at3`, `.ast`…
+  (`$VGMSTREAM` to force a specific binary).
+- ffmpeg for export; `libdl` (glibc) to load `libretrozxtune.so`.
+- To build: `cargo` + ALSA headers (provided by `brew install alsa-lib`, used at
+  build time only; the system libALSA is linked).
 
-## Utilisation
+## Usage
 
 ```
 ./build.sh
 ./run.sh
 ```
 
-- double-clic sur une archive → téléchargement, extraction, liste des pistes ;
-- les durées absentes des `.m3u` (PSF, XA, sets sans playlist) sont mesurées en
-  tâche de fond par `decode::probe` (~15 ms/piste, ouverture du module sans
-  rendu) puis stockées en base ;
-- clic sur une piste → décodage (0,1–0,5 s) puis lecture, boucle active ;
-- boucle : bouton du lecteur, fenêtre du format, période détectée ou A/B posée à
-  la souris et mémorisée par piste ;
-- export : dossier cible + « exporter la piste » ou « exporter la boucle » en
-  MP3/FLAC.
+- double-click an archive → download, extract, list the tracks;
+- durations missing from `.m3u` files (PSF, XA, sets without a playlist) are
+  measured in a background task by `decode::probe` (~15 ms/track, opening the
+  module without rendering) and stored in the database;
+- click a track → decode (0.1–0.5 s) then play, looping enabled;
+- loop: player button, format window, detected period, or A/B window set with
+  the mouse and remembered per track;
+- export: target folder + "exporter la piste" (export track) or "exporter la
+  boucle" (export loop) in MP3/FLAC.
 
-## Build de l'image OCI
+## Building the OCI image
 
 ```
 buildah build --file Containerfile --format docker --tag localhost/retroplayer-image:latest .
 ```
 
-Le workflow `.github/workflows/build.yml` construit cette image à chaque push
-`main` et la pousse sur `ghcr.io/elgabo86/retroplayer:latest` ; Gablue l'épingle
-par digest dans son `Containerfile-gablue`.
+The `.github/workflows/build.yml` workflow builds this image on every push to
+`main` and pushes it to `ghcr.io/elgabo86/retroplayer:latest`; Gablue pins it by
+digest in its `Containerfile-gablue`.
 
 ## Cache
 
 `~/.cache/retroplayer/`
 
-- `retroplayer.db` — base (partagée avec l'ancienne version) + tables `tracks` et `loops` ;
-- `archives/<id>/x` — archives extraites (conservées : rejouer ne re-télécharge pas) ;
-- rien pour l'audio : les pistes décodées restent en mémoire (LRU, 1024 Mo), un WAV
-  temporaire dans `/dev/shm` ne sert qu'à vgmstream puis disparaît ;
-- `bin/libretrozxtune.so` — décodeur en dev.
+- `retroplayer.db` — database (shared with the previous version) plus `tracks`
+  and `loops` tables;
+- `archives/<id>/x` — extracted archives (kept: replaying does not re-download);
+- nothing for audio: decoded tracks stay in memory (LRU, 1024 MB), a temporary
+  WAV in `/dev/shm` is only used for vgmstream and then removed;
+- `bin/libretrozxtune.so` — decoder in development.
 
-Un cache `gtracker` laissé par l'ancien nom est repris par un `rename` atomique au
-premier lancement (`~/.cache/gtracker` → `~/.cache/retroplayer`, idem pour la base).
+A `gtracker` cache left by the old name is picked up by an atomic `rename` on
+first launch (`~/.cache/gtracker` → `~/.cache/retroplayer`, same for the
+database).
 
-## Notes techniques
+## Technical notes
 
-- Le shim (`zxtune-lib/shim.cpp`) expose `zx_open_file`, durée/tags, renderer PCM
-  continu et seek ; il résout les `_lib=` des USF/PSF depuis le dossier du module.
-- Boucle naturelle : `LiveStream` (thread producteur + anneau borné) tire le PCM
-  de `zx_player_render` avec `looped=1`, sans saut PCM ni fondu. Le mode PCM
-  (`LoopSource`) reste pour les A/B manuels et vgmstream.
-- Les `.m3u` arrondissent à la seconde : `loopdetect::refine_announced` recale la
-  période sur le rendu (Kirby NES annonce 38 s pour 38,318 s).
-- `.m3u` indexés à partir de 0 (GBS) : zxtune compte à partir de 1 (`#0` invalide),
-  sinon chaque piste joue le morceau précédent et le titre ne correspond plus au
-  temps. Le shim accepte `#1` pour les formats multitrack (GBS) et le chemin
-  simple pour les monomodules (SPC/PSF/USF).
-- Le tag ID666 des SPC (`0xA9`) est la durée de jeu avant fondu, **pas** la période
-  musicale (Kamek : 21 s annoncés pour 8,548 s réels) : la période se détecte dans
-  le rendu.
-- Le blanc numérique de tête du rendu zxtune (28 à 75 ms, montée en régime du
-  moteur) est retiré du PCM et les fenêtres absolues suivent le décalage.
+- The shim (`zxtune-lib/shim.cpp`) exposes `zx_open_file`, duration/tags,
+  continuous PCM renderer and seek; it resolves `_lib=` references in USF/PSF
+  files from the module directory.
+- Natural loop: `LiveStream` (producer thread + bounded ring) pulls PCM from
+  `zx_player_render` with `looped=1`, with no PCM jump or fade. PCM mode
+  (`LoopSource`) remains for manual A/B and vgmstream.
+- `.m3u` files round to the second: `loopdetect::refine_announced` snaps the
+  period to the rendered audio (Kirby NES announces 38 s for 38.318 s).
+- `.m3u` files are 0-indexed (GBS): zxtune counts from 1 (`#0` is invalid),
+  otherwise each track plays the previous song and the title no longer matches
+  the time. The shim accepts `#1` for multitrack formats (GBS) and the simple
+  path for monomodules (SPC/PSF/USF).
+- The ID666 tag of SPC files (`0xA9`) is the play duration before fade-out,
+  **not** the musical period (Kamek: 21 s announced for 8.548 s actual): the
+  period is detected from the rendered audio.
+- The leading digital silence in zxtune output (28 to 75 ms, engine warm-up) is
+  stripped from the PCM and absolute windows follow the offset.
