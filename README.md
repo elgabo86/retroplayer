@@ -35,12 +35,15 @@ Standalone repository `elgabo86/retroplayer`: the application and
 - playback speed control (0.5x–2x logarithmic slider, `1x` reset button,
   pitch follows speed like a turntable, kept across tracks);
 - rhythmic **Pad slicer** (Fruity Slicer / Serato Sample style): opens in the
-  central panel (`Pad` button or `P`); slices the displayed loop on an equal
-  grid (4/8/16/32/64) or automatically on detected attacks, shows one
-  waveform tile per slice and an estimated BPM; clicking several pads chains
-  them at the next slice seam, sample-accurate and in rhythm (keys
-  1-4/QWER/ASDF/ZXCV for the first 16 pads); leaving the pad restores the base
-  loop (and the natural zxtune stream when applicable);
+  central panel (`Pad` button or `P`) and pauses global playback while in pad
+  mode; slices the loop on a beat-aligned grid (4/8/16/32/64 targets) or
+  automatically on detected attacks, shows one waveform tile per slice and an
+  editable BPM (estimated from onsets, `/2`, `x2`, `auto` — changing it
+  recomputes the grid); clicking pads chains them at the next slice seam,
+  sample-accurate and in rhythm; **Mono** mode keeps a single next pad (a new
+  click replaces the pending one, change of mind); right-click stops the chain
+  immediately; keys 1-4/QWER/ASDF/ZXCV for the first 16 pads; leaving the pad
+  restores the base loop (and the natural zxtune stream when applicable);
 - visible download/extraction progress: spinner + progress bar on the archive
   row, centred progress card with archive title and stage, and status bar bar
   (bytes downloaded when length is known, indeterminate moving bar otherwise);
@@ -141,8 +144,10 @@ database).
   on a 1 ms envelope, and finds the intro boundary on the fine envelope.
 - Pad slices use `Player`'s PCM loop source: queued slices are consumed at the
   loop seam inside the audio callback, so clicking several pads ahead chains
-  them in order without gaps; BPM comes from onset autocorrelation
-  (`tempo::estimate`), auto slices from onset peaks (`slice::detect_slices`).
+  them in order without gaps; BPM comes from mean-centred onset autocorrelation
+  (`tempo::estimate`, 60–220 BPM kept as-is, Yoshi SNES Underground = 194 BPM),
+  auto slices from onset peaks (`slice::detect_slices`); grid slices snap to
+  the estimated beat, so fixing the BPM fixes the cut positions.
 - `.m3u` files are 0-indexed (GBS): zxtune counts from 1 (`#0` is invalid),
   otherwise each track plays the previous song and the title no longer matches
   the time. The shim accepts `#1` for multitrack formats (GBS) and the simple

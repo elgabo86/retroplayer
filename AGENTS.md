@@ -203,23 +203,36 @@ bas.
   `seek_ms`. Les canaux coupés gardent leur mètre actif en gris.
 - **Pad rythmique (slicer, style Fruity Slicer / Serato Sample)** : onglet
   **Pistes / Pad** au centre (ou bouton **Pad** du transport, touche `P`) —
-  seule la colonne centrale change, le lecteur reste visible. La boucle affichée
-  est découpée en tuiles colorées avec mini-waveform de chaque tranche :
-  grille régulière **4 / 8 / 16 / 32 / 64** parties (`pad_parts`) ou **Auto**
+  seule la colonne centrale change, le lecteur reste visible. **En mode pad la
+  lecture globale s'arrête** (`toggle_pad_view` met la piste en pause ; le
+  premier pad cliqué joue sa tranche immédiatement ; en quittant le pad la
+  lecture globale reprend si elle jouait). La boucle affichée (sans
+  l'avant-boucle, `pad_source_window`) est découpée en tuiles colorées avec
+  mini-waveform de chaque tranche : grille **4 / 8 / 16 / 32 / 64** calée sur
+  les temps du BPM (`ensure_pad_slices` : pas = `unit` temps entiers, dernière
+  tranche partielle possible, max 96 tranches) ou **Auto**
   (`slice::detect_slices` : attaques RMS 10 ms, pics au-dessus du seuil espacés
   de ≥ 120 ms, jusqu'à 31 tranches). BPM estimé en tâche de fond
-  (`tempo::estimate`, affiché `≈ N BPM`) sur l'axe boucle. Un clic (ou touche
-  `1-4 / QWER / ASDF / ZXCV` pour les 16 premières) sur un pad :
-  - hors mode pad, `Player::pad_enter` bascule sur le PCM zxtune à la position
-    courante, garde la tranche en cours jusqu'à son bord puis enchaîne le pad
-    cliqué à la couture (décalage en rythme à l'échantillon près, sans coupure
-    ni latence) ; en pause/arrêt, le pad démarre tout de suite ;
+  (`tempo::estimate`, onset centré, balayage 60–220 BPM **sans replier les
+  tempos rapides** : Yoshi SNES « Underground » = 194 BPM et non 97 ; mesure
+  sur la boucle seule, pas l'avant-boucle) ; affiché dans un champ éditable
+  (`bpm_scale`, boutons `/2`, `x2`, `auto`) : corriger le tempo recalcule la
+  grille de découpe. Un clic gauche (ou touche `1-4 / QWER / ASDF / ZXCV` pour
+  les 16 premières) sur un pad :
+  - hors mode pad, `Player::pad_enter` bascule sur le PCM zxtune et démarre la
+    tranche cliquée immédiatement (la lecture globale étant en pause en mode
+    pad) ; en mode pad actif, le pad cliqué s'enchaîne à la couture suivante ;
   - en mode pad, `Player::pad_trigger` pousse la tranche dans une file FIFO
     (`Shared::pad_queue`, verrou pris seulement à la couture) : plusieurs pads
     cliqués d'avance s'enchaînent dans l'ordre ; file vide = la dernière tranche
-    se répète. Les pads en attente portent un badge d'ordre, le pad actif un halo
-    et sa progression ; la file affichée est synchronisée sur `loop_turns`
-    (chaque couture = un tour). Changer de découpe ou quitter l'onglet Pad
+    se répète. **Mode Mono** (`pad_mono`) : un seul « suivant » en attente,
+    `Player::pad_replace` remplace ce suivant si on clique un autre pad pendant
+    que ça joue (changer d'avis). **Clic droit** sur un pad : `Player::pad_stop`
+    vide la file et met la sortie en pause immédiatement (stoppe
+    l'enchaînement ; le pad suivant cliqué repart tout de suite). Les pads en
+    attente portent un badge d'ordre, le pad actif un halo et sa progression ;
+    la file affichée est synchronisée sur `loop_turns` (chaque couture = un
+    tour). Changer de découpe, de BPM ou quitter l'onglet Pad
     (`Player::pad_leave`) rend la boucle de base et, si elle bouclait
     naturellement, reprend le flux zxtune à la position courante. En mode pad le
     visualiseur de niveaux est en veille (il suit le flux live) ; le plan
