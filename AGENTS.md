@@ -262,7 +262,11 @@ bas.
   **décalée de la phase des attaques** (`bpm_phase` renvoyé par
   `tempo::estimate_info`, phase du peigne temporel) : les coupes tombent sur
   les temps au lieu de ~40 ms avant l'attaque (vécu Ape Escape « Fossil
-  Field », coupures perçues à côté) ; une phase inférieure à un temps est
+  Field », coupures perçues à côté) ; quand deux pics d'attaque sont forts
+  dans un temps (temps + croche, vécu Ape Escape « Time Station » : 0,125 et
+  0,625 temps), la phase retenue est le **premier** pic ≥ 70 % du max en
+  partant du début de la boucle, pas le plus fort, pour garder la grille sur
+  le temps et non sur le contretemps ; une phase inférieure à un temps est
   absorbée dans la première tranche (pas de micro-pad d'intro). BPM estimé en
   tâche de fond (`tempo::estimate`, enveloppe RMS **5 ms** — 10 ms lissait les
   attaques des breakbeats et donnait l'alias 2/3 —, onset centré) en deux
@@ -277,7 +281,13 @@ bas.
   « Fossil Field » : 163,57 → 165,00 BPM / 116 mesures ; « T-Rex's Lair » :
   126,34 → 118,74 ; « Thick Jungle » : 120 → 118,66) sans sauter sur les
   alias polyrythmiques 3/2 (Taj 90,98 et non 136,5) ni doubler Fossil Canyon
-  (61,96 / 19 mesures). Calage sur un nombre entier de mesures 4/4 seulement
+  (61,96 / 19 mesures). **Octave** : sous 90 BPM, si l'onset brut replié à un
+  demi-temps porte une attaque ≥ 75 % du pic (deux attaques fortes par temps,
+  donc temps perçu au double), le tempo est doublé (vécu Banjo-Tooie :
+  « Klungo » 65 → 130, « Opening » 67,5 → 135 / 29 mesures, « Ordnance
+  Storage » 62,5 → 125, « Clockwork Kazooie » 72,5 → 145, « Honey B.'s Hive »
+  65 → 130 ; Fossil Canyon reste à 62, son demi-temps plafonne à ~68 %).
+  Calage sur un nombre entier de mesures 4/4 seulement
   à moins de 0,03 mesure et si le score cohérent garde ≥ 97 % (l'ancienne
   tolérance de 2 % des mesures tordait Fossil Field de 164,0 à 163,57 pour
   115 mesures au lieu de 116) ; mesure sur la boucle seule, pas

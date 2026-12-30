@@ -360,8 +360,8 @@ pub fn estimate_info(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64
         if beat <= 0.0 {
             return (f64::NEG_INFINITY, 0.0);
         }
-        let nphi = 96usize;
-        let mut best = (f64::NEG_INFINITY, 0.0);
+        let nphi = 192usize;
+        let mut vals = vec![f64::NEG_INFINITY; nphi];
         for p in 0..nphi {
             let phase = beat * p as f64 / nphi as f64;
             let mut sum = 0.0;
@@ -373,13 +373,67 @@ pub fn estimate_info(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64
                 t += beat;
             }
             if count >= 2 {
-                let avg = sum / count as f64 - onset_mean;
-                if avg > best.0 {
-                    best = (avg, phase);
+                vals[p] = sum / count as f64 - onset_mean;
+            }
+        }
+        let (max_p, mx) = vals
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, &v)| (i, v))
+            .unwrap_or((0, f64::NEG_INFINITY));
+        if !mx.is_finite() {
+            return (mx, 0.0);
+        }
+        // Plusieurs pics peuvent être aussi forts (temps et contretemps
+        // d'une croche, ex. Ape Escape « Time Station » : attaque à 0,125 et
+        // 0,625 temps) : on prend le premier pic assez fort en partant du
+        // début de la boucle, ce qui garde la grille sur le premier temps au
+        // lieu de la décaler d'un demi-temps (contretemps).
+        let mut chosen = max_p;
+        if mx > 0.0 {
+            for p in 0..nphi {
+                let prev = vals[(p + nphi - 1) % nphi];
+                let next = vals[(p + 1) % nphi];
+                if vals[p] >= mx * 0.70 && vals[p] > 0.0 && vals[p] >= prev && vals[p] >= next {
+                    chosen = p;
+                    break;
                 }
             }
         }
-        best
+        (mx, beat * chosen as f64 / nphi as f64)
+    };
+    // force du pic à un demi-temps mesurée sur l'onset brut replié (32 bins
+    // par temps) : moins lissée que le peigne, elle sépare une attaque
+    // franche au demi-temps (vraie croche, tempo doublé) d'une syncope
+    // secondaire (Fossil Canyon 62 BPM garde son demi-temps à ~0,68)
+    let raw_half_ratio = |bpm: f64, phase: f64| -> f64 {
+        let beat = 60.0 / bpm;
+        if beat <= 0.0 {
+            return 0.0;
+        }
+        let nb = 32usize;
+        let mut fold = vec![0.0f64; nb];
+        for (i, &v) in raw_onset.iter().enumerate() {
+            let t = i as f64 * hop_s;
+            let b = ((t / beat).fract() * nb as f64) as usize % nb;
+            fold[b] += v;
+        }
+        let max_bin = fold.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        if !max_bin.is_finite() || max_bin <= 0.0 {
+            return 0.0;
+        }
+        let chosen_bin = (phase / beat).rem_euclid(1.0) * nb as f64;
+        let half_pos = (chosen_bin + nb as f64 / 2.0).rem_euclid(nb as f64);
+        let center = half_pos.round() as isize;
+        let mut half_val = f64::NEG_INFINITY;
+        for d in -1..=1 {
+            let idx = (center + d).rem_euclid(nb as isize) as usize;
+            if fold[idx] > half_val {
+                half_val = fold[idx];
+            }
+        }
+        (half_val / max_bin).max(0.0)
     };
 
     let mut best: Option<(f64, f64, f64)> = None; // (score combiné, bpm, phase)
@@ -425,6 +479,23 @@ pub fn estimate_info(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64
     }
     while out > 180.0 {
         out /= 2.0;
+    }
+    // tempo estimé à la moitié : sous 90 BPM, si le demi-temps porte une
+    // attaque presque aussi forte que le temps (onset brut replié ≥ 75 % du
+    // pic), la musique bat en réalité au double (vécu Banjo-Tooie : Klungo
+    // 65 → 130, Opening 67,5 → 135 / 29 mesures, Ordnance Storage 62,5 →
+    // 125, Clockwork Kazooie 72,5 → 145, Honey B.'s Hive 65 → 130 ; Fossil
+    // Canyon reste à 62 car son demi-temps plafonne à ~68 %, et les tempos
+    // ≥ 90 ne sont pas touchés). Le score cohérent préférait déjà le double
+    // dans ces cas mais l'ancre ±8 % l'empêchait.
+    if out < 90.0 {
+        let (mx, phase) = comb_for(out);
+        if mx > 0.0 {
+            let half_raw = raw_half_ratio(out, phase);
+            if half_raw >= 0.75 {
+                out *= 2.0;
+            }
+        }
     }
     // cale le tempo sur un nombre entier de mesures 4/4 de la boucle, mais
     // seulement si la boucle tombe vraiment sur une mesure entière (tolérance
