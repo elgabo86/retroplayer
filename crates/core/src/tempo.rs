@@ -4,10 +4,10 @@
 /// Estime le tempo (BPM) sur l'intervalle `[start, end]` en secondes.
 ///
 /// Enveloppe RMS par pas de 10 ms, onset = montée d'énergie en log, puis
-/// autocorrélation des onsets sur une période de 60–200 BPM. Un a priori
-/// log-normal autour de 120 BPM évite les erreurs d'octave (60 vs 120) et un
-/// léger bonus récompense les tempos dont la boucle tombe sur un nombre entier
-/// de temps. Renvoie `None` si le signal est trop court ou sans attaque.
+/// autocorrélation des onsets centrés sur une période de 60–220 BPM. Un a
+/// priori log-normal autour de 140 BPM départage les octaves (60/120/240) et
+/// un léger bonus récompense les tempos dont la boucle tombe sur un nombre
+/// entier de temps. Renvoie `None` si le signal est trop court ou sans attaque.
 pub fn estimate(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> Option<f64> {
     let ch = channels.max(1) as usize;
     let rate_f = rate as f64;
@@ -43,10 +43,19 @@ pub fn estimate(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> 
     // montée d'énergie (log) : insensible au niveau global, capture les attaques
     let mut onset = vec![0.0f64; env.len()];
     let mut prev = (1.0 + env[0] * 20.0).ln();
+    let mut onset_sum = 0.0;
     for i in 1..env.len() {
         let cur = (1.0 + env[i] * 20.0).ln();
         onset[i] = (cur - prev).max(0.0);
+        onset_sum += onset[i];
         prev = cur;
+    }
+    // centrer l'onset : sans ça, sa moyenne positive domine l'autocorrélation
+    // et un tempo lent (moitié) gagne à tort (vécu Yoshi « Underground » :
+    // 97 BPM au lieu de 194, et découpage à contretemps)
+    let onset_mean = onset_sum / onset.len() as f64;
+    for v in &mut onset {
+        *v -= onset_mean;
     }
     let energy: f64 = onset.iter().map(|v| v * v).sum();
     if energy / onset.len() as f64 <= 1e-12 {
@@ -81,7 +90,7 @@ pub fn estimate(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> 
         if c <= 0.0 {
             return -1.0;
         }
-        let prior = (-((bpm / 120.0).ln()).powi(2) / (2.0 * 0.45 * 0.45)).exp();
+        let prior = (-((bpm / 140.0).ln()).powi(2) / (2.0 * 0.45 * 0.45)).exp();
         let beats = duration / (60.0 / bpm);
         let frac = (beats - beats.round()).abs();
         let align = if frac < 0.04 { 1.12 } else { 1.0 };
@@ -89,7 +98,7 @@ pub fn estimate(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> 
     };
     let mut best = (f64::NEG_INFINITY, 120.0);
     let mut bpm = 60.0;
-    while bpm <= 200.0 {
+    while bpm <= 220.0 {
         let s = weighted(bpm);
         if s > best.0 {
             best = (s, bpm);
@@ -101,7 +110,7 @@ pub fn estimate(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> 
     }
     let mut fine = best;
     let mut b = (best.1 - 0.5).max(50.0);
-    let hi = (best.1 + 0.5).min(220.0);
+    let hi = (best.1 + 0.5).min(230.0);
     while b <= hi {
         let s = weighted(b);
         if s > fine.0 {
@@ -110,10 +119,12 @@ pub fn estimate(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> 
         b += 0.01;
     }
     let mut out = fine.1;
-    while out < 70.0 {
+    while out < 60.0 {
         out *= 2.0;
     }
-    while out > 180.0 {
+    // ne pas replier les tempos rapides dans 60–180 : un morceau à 194 BPM
+    // (Yoshi SNES) serait affiché 97 et découpé à contretemps
+    while out > 240.0 {
         out /= 2.0;
     }
     Some(out)
@@ -141,6 +152,28 @@ mod tests {
         }
         let bpm = estimate(&pcm, 1, rate, 0.0, 4.0).expect("tempo");
         assert!((bpm - 120.0).abs() < 2.0, "bpm estimé {bpm}");
+    }
+
+    /// Train de clics à 194 BPM : doit rester 194 (pas replié à 97).
+    #[test]
+    fn tempo_rapide_non_replie() {
+        let rate = 44_100u32;
+        let period = (60.0 / 194.0 * rate as f64) as usize;
+        let mut pcm = vec![0.0f32; rate as usize * 4];
+        let mut start = 0usize;
+        while start < pcm.len() {
+            for i in 0..1500usize {
+                if start + i >= pcm.len() {
+                    break;
+                }
+                let t = i as f32 / rate as f32;
+                pcm[start + i] = (1.0 - i as f32 / 1500.0)
+                    * (t * 2.0 * std::f32::consts::PI * 900.0).sin();
+            }
+            start += period;
+        }
+        let bpm = estimate(&pcm, 1, rate, 0.0, 4.0).expect("tempo");
+        assert!((bpm - 194.0).abs() < 3.0, "bpm estimé {bpm}");
     }
 
     #[test]

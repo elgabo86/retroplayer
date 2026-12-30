@@ -239,9 +239,16 @@ struct App {
     pad_base: LoopWindow,
     pad_slices: Vec<LoopWindow>,
     pad_peaks: Vec<Vec<f32>>,
-    pad_slices_key: (f64, f64, usize),
+    pad_slices_key: (f64, f64, usize, usize),
     pad_pending: Vec<usize>,
     pad_turn_seen: u64,
+    /// Mono : un seul pad « suivant » (un nouveau clic remplace le suivant) ;
+    /// sinon file FIFO de plusieurs pads d'avance.
+    pad_mono: bool,
+    /// Correction manuelle du BPM (facteur appliqué au BPM détecté).
+    bpm_scale: f64,
+    /// La lecture globale jouait-elle quand le mode pad s'est ouvert ?
+    pad_was_playing: bool,
 }
 
 impl App {
@@ -353,9 +360,12 @@ impl App {
             },
             pad_slices: Vec::new(),
             pad_peaks: Vec::new(),
-            pad_slices_key: (0.0, 0.0, 0),
+            pad_slices_key: (0.0, 0.0, 0, 0),
             pad_pending: Vec::new(),
             pad_turn_seen: 0,
+            pad_mono: false,
+            bpm_scale: 1.0,
+            pad_was_playing: false,
         };
         app.refresh_cached();
         app
@@ -565,12 +575,14 @@ impl App {
                     self.channel_names = names;
                     self.channel_mask = 0;
                     self.bpm = None;
+                    self.bpm_scale = 1.0;
+                    self.pad_was_playing = false;
                     self.track_gen = self.track_gen.wrapping_add(1);
                     self.activity = None;
                     self.activity_axis = (0.0, 0.0);
                     self.pad_active = false;
                     self.pad_pending.clear();
-                    self.pad_slices_key = (0.0, 0.0, 0);
+                    self.pad_slices_key = (0.0, 0.0, 0, 0);
                     self.pad_slices.clear();
                     self.pad_peaks.clear();
                     self.pad_auto = false;
@@ -781,6 +793,12 @@ impl App {
         }
     }
 
+    fn effective_bpm(&self) -> Option<f64> {
+        self.bpm
+            .map(|b| b * self.bpm_scale)
+            .filter(|b| b.is_finite() && *b > 20.0)
+    }
+
     /// Recalcule la waveform et le plan d'activité des canaux pour l'axe
     /// courant ; relance le BPM et l'analyse des canaux si l'axe a changé.
     fn refresh_view(&mut self, force: bool) {
@@ -818,14 +836,25 @@ impl App {
             None
         };
         self.bpm = None;
-        if b > a + 1.0 {
+        // le BPM se mesure sur la boucle elle-même (pas l'avant-boucle)
+        let (ba, bb) = if self.looping
+            && self.loop_window.end > self.loop_window.start + 1.0
+        {
+            (
+                self.loop_window.start.clamp(0.0, self.pcm_total),
+                self.loop_window.end.clamp(0.0, self.pcm_total),
+            )
+        } else {
+            (a, b)
+        };
+        if bb > ba + 1.0 {
             let gen = self.track_gen;
             let tx = self.msg_tx.clone();
             let pcm2 = pcm.clone();
             let ch = self.pcm_channels;
             let rate = self.pcm_rate;
             std::thread::spawn(move || {
-                let bpm = retroplayer_core::tempo::estimate(&pcm2, ch, rate, a, b);
+                let bpm = retroplayer_core::tempo::estimate(&pcm2, ch, rate, ba, bb);
                 let _ = tx.send(Msg::Bpm(gen, bpm));
             });
         }
@@ -863,22 +892,26 @@ impl App {
         let use_auto = self.pad_auto
             && self.pad_auto_base == (base.start, base.end)
             && !self.pad_auto_slices.is_empty();
-        let key = (base.start, base.end, if use_auto { 0 } else { parts });
-        let want_len = if use_auto {
-            self.pad_auto_slices.len()
+        let eff_bpm = self.effective_bpm();
+        let bpm_key = if use_auto {
+            0
         } else {
-            parts
+            (eff_bpm.unwrap_or(0.0) * 100.0).round().max(0.0) as usize
         };
-        if key == self.pad_slices_key && self.pad_slices.len() == want_len {
+        let key = (
+            base.start,
+            base.end,
+            if use_auto { 0 } else { parts },
+            bpm_key,
+        );
+        if key == self.pad_slices_key && !self.pad_slices.is_empty() {
             return;
         }
         if self.pad_active {
             self.leave_pad();
         }
-        let mut slices = if use_auto {
-            self.pad_auto_slices.clone()
-        } else {
-            let len = (base.end - base.start).max(0.0);
+        let len = (base.end - base.start).max(0.0);
+        let equal_slices = || {
             let mut v = Vec::with_capacity(parts);
             for i in 0..parts {
                 let s = base.start + len * i as f64 / parts as f64;
@@ -886,6 +919,40 @@ impl App {
                 v.push(LoopWindow { start: s, end: e });
             }
             v
+        };
+        let mut slices = if use_auto {
+            self.pad_auto_slices.clone()
+        } else if let Some(bpm) = eff_bpm {
+            // grille calée sur les temps : la durée d'une tranche est un
+            // nombre entier de temps (le tempo faux décalait toutes les
+            // coupes — vécu Yoshi SNES 30/12)
+            let beat = 60.0 / bpm;
+            let beats_total = len / beat;
+            if beats_total >= 1.0 {
+                let mut unit = ((beats_total / parts as f64).round() as usize).max(1);
+                while (beats_total / unit as f64).ceil() as usize > 96 {
+                    unit += 1;
+                }
+                let step = unit as f64 * beat;
+                let mut v = Vec::new();
+                let mut t = base.start;
+                while t < base.end - 0.001 {
+                    let e = (t + step).min(base.end);
+                    if e > t + 0.001 {
+                        v.push(LoopWindow { start: t, end: e });
+                    }
+                    t += step;
+                }
+                if v.len() >= 2 {
+                    v
+                } else {
+                    equal_slices()
+                }
+            } else {
+                equal_slices()
+            }
+        } else {
+            equal_slices()
         };
         slices.retain(|s| s.end > s.start + 0.001);
         let pcm = self.pcm.clone();
@@ -927,11 +994,54 @@ impl App {
                 return;
             }
             self.pad_open = true;
+            // en mode pad, la lecture globale s'arrête : seuls les pads jouent
+            if let Some(p) = self.player.as_mut() {
+                let playing = p.total() > 0.0 && !p.is_paused() && !p.exhausted();
+                self.pad_was_playing = playing;
+                if playing {
+                    p.toggle_pause();
+                }
+            }
             self.ensure_pad_slices();
+            self.status = if self.pad_was_playing {
+                "Pad — lecture globale en pause : clique un pad".into()
+            } else {
+                "Pad — clique un pad pour jouer une tranche".into()
+            };
         } else {
             self.pad_open = false;
-            self.leave_pad();
+            let was_playing = self.pad_was_playing;
+            if self.pad_active {
+                self.leave_pad();
+                if !was_playing {
+                    if let Some(p) = self.player.as_mut() {
+                        if !p.is_paused() {
+                            p.toggle_pause();
+                        }
+                    }
+                }
+            } else if was_playing {
+                if let Some(p) = self.player.as_mut() {
+                    if p.is_paused() {
+                        p.toggle_pause();
+                    }
+                }
+            }
+            self.pad_was_playing = false;
         }
+    }
+
+    /// Clic droit sur un pad : stoppe net la lecture des pads et vide la file.
+    fn stop_pad_chain(&mut self) {
+        if !self.pad_active {
+            return;
+        }
+        if let Some(p) = self.player.as_mut() {
+            p.pad_stop();
+            self.pad_turn_seen = p.loop_turns();
+        }
+        self.pad_pending.clear();
+        self.status = "Pad — enchaînement stoppé".into();
     }
 
     /// Découpe automatique sur les attaques (style Fruity Slicer / Serato
@@ -971,7 +1081,7 @@ impl App {
         self.pad_auto = true;
         self.pad_auto_slices = slices;
         self.pad_auto_base = (a, b);
-        self.pad_slices_key = (0.0, 0.0, 0);
+        self.pad_slices_key = (0.0, 0.0, 0, 0);
         self.ensure_pad_slices();
         self.status = format!("Découpe auto : {n} tranches sur les attaques");
     }
@@ -1015,7 +1125,15 @@ impl App {
             }
         } else {
             let immediate = player.is_paused() || player.exhausted();
-            if player.pad_trigger(slices[idx]) {
+            if self.pad_mono && !immediate {
+                // mono : un seul « suivant » en attente, un nouveau clic
+                // remplace celui qui attendait (changer d'avis)
+                if player.pad_replace(slices[idx]) {
+                    self.pad_pending.clear();
+                    self.pad_pending.push(idx);
+                    self.status = format!("Pad {} — suivant (mono)", idx + 1);
+                }
+            } else if player.pad_trigger(slices[idx]) {
                 if immediate {
                     self.pad_pending.clear();
                     self.pad_turn_seen = player.loop_turns();
@@ -1095,7 +1213,9 @@ impl App {
             return;
         }
         if space {
-            if let Some(player) = self.player.as_mut() {
+            if self.pad_open && !self.pad_active {
+                self.status = "Mode pad : clique un pad pour jouer".into();
+            } else if let Some(player) = self.player.as_mut() {
                 player.toggle_pause();
             }
         }
@@ -2238,9 +2358,13 @@ impl App {
         let base_end = self.pad_slices.last().map(|s| s.end).unwrap_or(0.0);
         let parts = self.pad_parts;
         let auto = self.pad_auto;
-        let bpm = self.bpm;
+        let bpm = self.effective_bpm();
+        let raw_bpm = self.bpm;
+        let scale = self.bpm_scale;
+        let mono = self.pad_mono;
         let active = self.pad_active;
         let slice_len = (base_end - base_start) / self.pad_slices.len().max(1) as f64;
+        let slice_beats = bpm.map(|b| slice_len / (60.0 / b));
 
         ui.horizontal(|ui| {
             theme::section_header(ui, "PAD RYTHMIQUE");
@@ -2253,6 +2377,8 @@ impl App {
                     self.pad_slices.len(),
                     if auto {
                         " (auto, attaques)".to_string()
+                    } else if let Some(beats) = slice_beats {
+                        format!(" de {:.2} s (~{:.1} temps)", slice_len, beats)
                     } else {
                         format!(" de {:.2} s", slice_len)
                     }
@@ -2264,6 +2390,9 @@ impl App {
         ui.add_space(4.0);
         let mut new_parts: Option<usize> = None;
         let mut do_auto = false;
+        let mut new_mono: Option<bool> = None;
+        let mut bpm_edit: Option<f64> = None;
+        let mut scale_new: Option<f64> = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(RichText::new("DÉCOUPE").size(9.5).color(theme::MUTED));
@@ -2275,37 +2404,80 @@ impl App {
             }
             for n in [4usize, 8, 16, 32, 64] {
                 if pill_button(ui, &format!("{n}"), !auto && parts == n, theme::ACCENT, true)
-                    .on_hover_text(format!("découper la boucle en {n} parties égales"))
+                    .on_hover_text(format!("découper la boucle en ~{n} tranches calées sur les temps"))
                     .clicked()
                 {
                     new_parts = Some(n);
                 }
             }
             ui.separator();
-            ui.label(
-                RichText::new(match bpm {
-                    Some(b) => format!("≈ {b:.0} BPM"),
-                    None => "BPM : analyse…".to_string(),
-                })
-                .small()
-                .monospace()
-                .color(theme::LOOP),
-            );
-            if active {
+            if raw_bpm.is_some() {
+                let mut eff = bpm.unwrap_or(120.0);
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut eff)
+                            .speed(0.5)
+                            .range(30.0..=300.0)
+                            .max_decimals(1),
+                    )
+                    .on_hover_text("BPM estimé — glisser ou modifier pour corriger le tempo (la découpe suit les temps)")
+                    .changed()
+                {
+                    bpm_edit = Some(eff);
+                }
+                ui.label(RichText::new("BPM").size(9.5).color(theme::LOOP));
+                if pill_button(ui, "/2", false, theme::LOOP, true)
+                    .on_hover_text("diviser le tempo par 2 (corriger une octave)")
+                    .clicked()
+                {
+                    scale_new = Some(scale * 0.5);
+                }
+                if pill_button(ui, "x2", false, theme::LOOP, true)
+                    .on_hover_text("multiplier le tempo par 2")
+                    .clicked()
+                {
+                    scale_new = Some(scale * 2.0);
+                }
+                if (scale - 1.0).abs() > 0.005
+                    && pill_button(ui, "auto", false, theme::MUTED, true)
+                        .on_hover_text("revenir au BPM détecté")
+                        .clicked()
+                {
+                    scale_new = Some(1.0);
+                }
+            } else {
                 ui.label(
-                    RichText::new("pad actif")
+                    RichText::new("BPM : analyse…")
                         .small()
-                        .color(theme::ACCENT),
+                        .monospace()
+                        .color(theme::LOOP),
                 );
+            }
+            ui.separator();
+            if pill_button(ui, "Mono", mono, theme::ACCENT, true)
+                .on_hover_text(
+                    "mono : un seul pad suivant en attente ; cliquer un autre pad \
+                     remplace celui qui attend (changer d'avis). Sinon file de plusieurs pads.",
+                )
+                .clicked()
+            {
+                new_mono = Some(!mono);
+            }
+            if active {
+                ui.label(RichText::new("pad actif").small().color(theme::ACCENT));
             }
         });
         ui.add_space(2.0);
         ui.label(
-            RichText::new(
+            RichText::new(if mono {
+                "Mono : un seul pad suivant en attente — cliquer un autre pendant que ça joue \
+                 remplace le suivant. Clic droit sur un pad : stopper l'enchaînement. \
+                 Touches 1-4 / QWER / ASDF / ZXCV."
+            } else {
                 "Clique plusieurs pads à la suite : ils s'enchaînent au temps suivant \
                  (couture à l'échantillon près), sans couper le rythme. \
-                 Touches 1-4 / QWER / ASDF / ZXCV.",
-            )
+                 Clic droit sur un pad : stopper l'enchaînement. Touches 1-4 / QWER / ASDF / ZXCV."
+            })
             .small()
             .weak(),
         );
@@ -2316,10 +2488,44 @@ impl App {
                 self.leave_pad();
                 self.pad_auto = false;
                 self.pad_parts = n;
-                self.pad_slices_key = (0.0, 0.0, 0);
+                self.pad_slices_key = (0.0, 0.0, 0, 0);
                 self.ensure_pad_slices();
-                self.status = format!("Découpe : {n} parties égales");
+                self.status = format!("Découpe : ~{n} tranches calées sur les temps");
             }
+        }
+        if let Some(eff) = bpm_edit {
+            if let Some(raw) = self.bpm {
+                self.bpm_scale = (eff / raw).clamp(0.1, 8.0);
+                self.leave_pad();
+                self.pad_slices_key = (0.0, 0.0, 0, 0);
+                self.ensure_pad_slices();
+                self.status = format!("BPM corrigé : {eff:.1}");
+            }
+        }
+        if let Some(sc) = scale_new {
+            self.bpm_scale = sc.clamp(0.1, 8.0);
+            self.leave_pad();
+            self.pad_slices_key = (0.0, 0.0, 0, 0);
+            self.ensure_pad_slices();
+            self.status = format!(
+                "BPM : {:.1} (facteur {:.2})",
+                self.effective_bpm().unwrap_or(0.0),
+                self.bpm_scale
+            );
+        }
+        if let Some(m) = new_mono {
+            self.pad_mono = m;
+            if m {
+                if let Some(p) = self.player.as_mut() {
+                    p.cancel_queued_loop();
+                }
+                self.pad_pending.clear();
+            }
+            self.status = if m {
+                "Mode mono : un seul pad suivant".into()
+            } else {
+                "Mode file : plusieurs pads s'enchaînent".into()
+            };
         }
         ui.add_space(8.0);
 
@@ -2360,6 +2566,7 @@ impl App {
             "1", "2", "3", "4", "Q", "W", "E", "R", "A", "S", "D", "F", "Z", "X", "C", "V",
         ];
         let mut clicked: Option<usize> = None;
+        let mut right_clicked = false;
         egui::ScrollArea::vertical()
             .id_salt("pad_grid")
             .auto_shrink([false, false])
@@ -2396,8 +2603,11 @@ impl App {
                             if resp.clicked() {
                                 clicked = Some(idx);
                             }
+                            if resp.secondary_clicked() {
+                                right_clicked = true;
+                            }
                             resp.on_hover_text(format!(
-                                "Pad {} — {:.2} s\ncliquer pour lancer (au prochain temps si la musique tourne)",
+                                "Pad {} — {:.2} s\nclic gauche : lancer la tranche\nclic droit : stopper l'enchaînement",
                                 idx + 1,
                                 duration
                             ));
@@ -2406,7 +2616,9 @@ impl App {
                     ui.add_space(gap);
                 }
             });
-        if let Some(i) = clicked {
+        if right_clicked {
+            self.stop_pad_chain();
+        } else if let Some(i) = clicked {
             self.trigger_pad(i);
         }
         if !pending.is_empty() {
@@ -2885,7 +3097,9 @@ impl App {
             self.status = "Lecture — boucle A/B".into();
         }
         if toggle_pause {
-            if let Some(p) = self.player.as_mut() {
+            if self.pad_open && !self.pad_active {
+                self.status = "Mode pad : clique un pad pour jouer".into();
+            } else if let Some(p) = self.player.as_mut() {
                 p.toggle_pause();
             }
         }

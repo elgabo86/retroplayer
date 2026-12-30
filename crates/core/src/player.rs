@@ -976,6 +976,33 @@ impl Player {
         true
     }
 
+    /// Remplace la tranche suivante en file (mode mono : un seul « suivant »,
+    /// un nouveau clic change d'avis avant la couture).
+    pub fn pad_replace(&mut self, slice: LoopWindow) -> bool {
+        if !self.pad_active || self.pcm.is_none() {
+            return false;
+        }
+        if let Ok(mut q) = self.shared.pad_queue.lock() {
+            q.clear();
+        }
+        self.push_pad_slice(slice);
+        true
+    }
+
+    /// Stoppe l'enchaînement des pads : vide la file et met la sortie en
+    /// pause immédiatement (clic droit sur un pad). Le prochain clic sur un
+    /// pad repart tout de suite sur sa tranche.
+    pub fn pad_stop(&mut self) {
+        if !self.pad_active {
+            return;
+        }
+        self.cancel_queued_loop();
+        self.cancel_queued_segment();
+        self.shared.stop.store(0, Ordering::Relaxed);
+        self.sink.pause();
+        self.paused = true;
+    }
+
     /// Sort du mode pad : restaure la fenêtre de boucle d'origine et, si la
     /// piste bouclait naturellement, reprend le flux zxtune à la position
     /// courante.
