@@ -204,9 +204,13 @@ bas.
 - **Pad rythmique (slicer, style Fruity Slicer / Serato Sample)** : onglet
   **Pistes / Pad** au centre (ou bouton **Pad** du transport, touche `P`) —
   seule la colonne centrale change, le lecteur reste visible. **En mode pad la
-  lecture globale s'arrête** (`toggle_pad_view` met la piste en pause ; le
-  premier pad cliqué joue sa tranche immédiatement ; en quittant le pad la
-  lecture globale reprend si elle jouait). La boucle affichée (sans
+  lecture globale s'arrête** (`toggle_pad_view` met la piste en pause ; charger
+  une piste pad ouvert la met aussi en pause ; le premier pad cliqué joue sa
+  tranche immédiatement ; en quittant le pad la lecture globale reprend si
+  elle jouait). La grille active n'est jamais remplacée sous les doigts par
+  l'arrivée asynchrone du BPM (`ensure_pad_slices` : tant que `pad_active`,
+  une clé différente attend la sortie du pad ; sinon quitter le pad rendait la
+  main à la musique entière, vécu 30/12). La boucle affichée (sans
   l'avant-boucle, `pad_source_window`) est découpée en tuiles colorées avec
   mini-waveform de chaque tranche : grille **4 / 8 / 16 / 32 / 64** calée sur
   les **mesures** (4 temps) quand la boucle en compte plusieurs, sinon sur les
@@ -220,9 +224,10 @@ bas.
   un champ éditable (`bpm_scale`, boutons `/2`, `x2`, `auto`) : corriger le
   tempo recalcule la grille de découpe. Un clic gauche (ou touche
   `1-4 / QWER / ASDF / ZXCV` pour les 16 premières) sur un pad :
-  - hors mode pad, `Player::pad_enter` bascule sur le PCM zxtune et démarre la
-    tranche cliquée immédiatement (la lecture globale étant en pause en mode
-    pad) ; en mode pad actif, le pad cliqué s'enchaîne à la couture suivante ;
+  - hors mode pad, `Player::pad_enter` coupe la lecture globale (PCM ou flux
+    live) et démarre la tranche cliquée immédiatement, que la piste ait joué
+    ou non (jamais de clic mis en file derrière la musique en cours : vécu
+    30/12) ; en mode pad actif, le pad cliqué s'enchaîne à la couture suivante ;
   - en mode pad, `Player::pad_trigger` pousse la tranche dans une file FIFO
     (`Shared::pad_queue`, verrou pris seulement à la couture) : plusieurs pads
     cliqués d'avance s'enchaînent dans l'ordre ; file vide = la dernière tranche

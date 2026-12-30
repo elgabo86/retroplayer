@@ -901,11 +901,10 @@ impl Player {
         self.pad_active
     }
 
-    /// Entre en mode pad rythmique : la tranche `slices[clicked]` est jouée en
-    /// boucle, et si la musique joue déjà dans une autre tranche, le clic est
-    /// programmé pour la **couture suivante** (décalage en rythme, à
-    /// l'échantillon près, sans couper la musique en cours). Un pad cliqué en
-    /// pause ou à l'arrêt démarre immédiatement sa tranche.
+    /// Entre en mode pad rythmique : la musique globale est arrêtée net et la
+    /// tranche `slices[clicked]` démarre immédiatement en boucle. Un clic sur
+    /// un pad ne doit jamais laisser la piste entière continuer ni attendre une
+    /// couture (vécu 30/12 : « il continue à jouer la musique entière »).
     pub fn pad_enter(&mut self, base: LoopWindow, slices: &[LoopWindow], clicked: usize) -> bool {
         if self.pcm.is_none() || slices.is_empty() || clicked >= slices.len() {
             return false;
@@ -919,65 +918,35 @@ impl Player {
             start: base_start,
             end: base_end,
         };
+        let slice = slices[clicked];
+        let (cs, ce) = self.slice_samples(slice);
+        if ce <= cs {
+            return false;
+        }
         if !self.pad_active {
             self.pad_prev_looping = self.looping;
             self.pad_prev_natural = self.natural;
             self.pad_base = base;
             self.pad_active = true;
         }
-        let live = self.live.is_some();
-        let was_paused = self.paused;
-        let active = (live || !self.sink.empty()) && !was_paused;
-        let current_pos = self.position_abs();
-        let pos_in_base = if live {
-            // en flux live la position n'est pas repliée : on la replie sur la base
-            let len = (base.end - base.start).max(0.001);
-            base.start + (current_pos - base.start).rem_euclid(len)
-        } else {
-            current_pos
-        };
+        self.stop_live();
         self.cancel_queued_loop();
         self.cancel_queued_segment();
         self.shared.stop.store(0, Ordering::Relaxed);
         self.looping = true;
         self.paused = false;
-
-        let (cur_idx, start_pos, queue_click) = if active {
-            if let Some(i) = slices.iter().position(|s| {
-                pos_in_base >= s.start - 1e-4 && pos_in_base < s.end - 1e-4
-            }) {
-                (i, pos_in_base, true)
-            } else {
-                (clicked, slices[clicked].start, false)
-            }
-        } else {
-            (clicked, slices[clicked].start, false)
-        };
-        let cur = slices[cur_idx];
-        let (cs, ce) = self.slice_samples(cur);
         self.shared.loop_start.store(cs, Ordering::Relaxed);
         self.shared.loop_end.store(ce, Ordering::Relaxed);
         self.shared.looping.store(true, Ordering::Relaxed);
-        // réinjecter la source si on vient du flux live, d'une pause, d'une
-        // source finie ou d'une position hors de la tranche visée
-        let need_restart = live
-            || self.sink.empty()
-            || !active
-            || (start_pos - pos_in_base).abs() > 0.002;
-        if need_restart {
-            if live {
-                self.stop_live();
-            }
-            self.sink.stop();
-            self.queue_from(start_pos);
-            self.shared.loop_start.store(cs, Ordering::Relaxed);
-            self.shared.loop_end.store(ce, Ordering::Relaxed);
-            self.shared.looping.store(true, Ordering::Relaxed);
-            self.sink.play();
-        }
-        if queue_click {
-            self.push_pad_slice(slices[clicked]);
-        }
+        self.sink.stop();
+        self.queue_from(slice.start);
+        // `queue_from` remet la bascule à zéro : on réaffirme la fenêtre après
+        // pour que la source démarre dans la tranche cliquée
+        self.shared.loop_start.store(cs, Ordering::Relaxed);
+        self.shared.loop_end.store(ce, Ordering::Relaxed);
+        self.shared.looping.store(true, Ordering::Relaxed);
+        self.shared.pos.store(cs, Ordering::Relaxed);
+        self.sink.play();
         true
     }
 
@@ -1620,6 +1589,47 @@ mod tests {
         assert_eq!(sh.loop_end.load(Ordering::Relaxed), 900);
         assert_eq!(sh.next_end.load(Ordering::Relaxed), 0, "bascule consommée");
         assert!(sh.turns.load(Ordering::Relaxed) >= 2);
+    }
+
+    /// Premier clic dans le pad : la tranche cliquée démarre tout de suite,
+    /// même si la musique globale jouait (vécu 30/12 : le morceau entier
+    /// continuait et aucun pad n'était montré actif).
+    #[test]
+    fn pad_enter_demarre_la_tranche_cliquee() {
+        let Ok(mut p) = Player::new() else {
+            eprintln!("aucune sortie audio : test non applicable");
+            return;
+        };
+        let data = Arc::new(vec![0.0f32; 44_100 * 2]);
+        let base = LoopWindow {
+            start: 0.0,
+            end: 1.0,
+        };
+        p.load(data, 2, 44_100, 1.0, base, true, true, None, false);
+        let slices = vec![
+            LoopWindow {
+                start: 0.0,
+                end: 0.25,
+            },
+            LoopWindow {
+                start: 0.25,
+                end: 0.5,
+            },
+            LoopWindow {
+                start: 0.5,
+                end: 0.75,
+            },
+        ];
+        assert!(p.pad_enter(base, &slices, 1));
+        let w = p.window();
+        assert!(
+            (w.start - 0.25).abs() < 0.002 && (w.end - 0.5).abs() < 0.002,
+            "fenêtre {:?} au lieu de la tranche cliquée",
+            w
+        );
+        assert!(!p.is_paused(), "la tranche doit sonner immédiatement");
+        assert!(p.pad_active());
+        assert_eq!(p.pad_queue_len(), 0, "pas de clic mis en attente");
     }
 
     /// Un rendu commence souvent par quelques dizaines de ms de zéros (SPU) :

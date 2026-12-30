@@ -620,6 +620,17 @@ impl App {
                         None => status = "Sortie audio indisponible".into(),
                     }
                     self.status = status;
+                    if self.pad_open {
+                        // une piste chargée alors que le pad est ouvert ne doit
+                        // pas jouer toute seule par-dessus le mode pad
+                        if let Some(player) = self.player.as_mut() {
+                            if !player.is_paused() && !player.exhausted() {
+                                player.toggle_pause();
+                            }
+                        }
+                        self.pad_was_playing = true;
+                        self.status = "Mode pad — clique une tranche".into();
+                    }
                     self.refresh_view(true);
                 }
                 Msg::Deleted(id, bytes) => {
@@ -908,7 +919,11 @@ impl App {
             return;
         }
         if self.pad_active {
-            self.leave_pad();
+            // une grille déjà en cours de lecture n'est pas remplacée sous les
+            // doigts (arrivée asynchrone du BPM, etc.) : on garde la découpe
+            // active jusqu'à la sortie du mode pad. Quitter le pad ici rendait
+            // la main à la musique entière sans prévenir (vécu 30/12).
+            return;
         }
         let len = (base.end - base.start).max(0.0);
         let equal_slices = || {
