@@ -35,6 +35,9 @@ struct Shared {
     jumps: AtomicU64,
     /// Nombre de tours de boucle effectués (la GUI s'en sert comme horloge).
     turns: AtomicU64,
+    /// File de tranches à jouer aux coutures de pads (paires d'échantillons).
+    /// Verrou pris seulement à la couture (pas par échantillon).
+    pad_queue: Mutex<VecDeque<(u64, u64)>>,
 }
 
 struct LoopSource {
@@ -231,9 +234,22 @@ impl LoopSource {
     /// programmée, sinon le début de la fenêtre courante. Le changement se fait
     /// ici, dans la source, donc à l'échantillon près.
     fn wrap_to(&mut self) -> usize {
-        let ns = self.shared.next_start.load(Ordering::Relaxed);
-        let ne = self.shared.next_end.load(Ordering::Relaxed);
+        let mut ns = self.shared.next_start.load(Ordering::Relaxed);
+        let mut ne = self.shared.next_end.load(Ordering::Relaxed);
         self.shared.turns.fetch_add(1, Ordering::Relaxed);
+        if !(ne > ns && ne as usize <= self.data.len()) {
+            // file de pads : la tranche suivante démarre à la couture, dans
+            // l'ordre des clics (plusieurs pads cliqués d'avance s'enchaînent)
+            if let Ok(mut q) = self.shared.pad_queue.lock() {
+                while let Some((s, e)) = q.pop_front() {
+                    if e > s && e as usize <= self.data.len() {
+                        ns = s;
+                        ne = e;
+                        break;
+                    }
+                }
+            }
+        }
         if ne > ns && ne as usize <= self.data.len() {
             self.shared.loop_start.store(ns, Ordering::Relaxed);
             self.shared.loop_end.store(ne, Ordering::Relaxed);
@@ -583,6 +599,14 @@ pub struct Player {
     /// Masque de canaux zxtune (bit N à 1 = canal coupé), appliqué au flux
     /// continu et réutilisé à chaque bascule sur le flux zxtune.
     channel_mask: u64,
+    /// Vitesse de lecture (1.0 = normale), déléguée à rodio.
+    speed: f32,
+    /// Mode pad rythmique : la lecture tourne sur une tranche en boucle et
+    /// les clics suivants s'enchaînent à la couture.
+    pad_active: bool,
+    pad_prev_looping: bool,
+    pad_prev_natural: bool,
+    pad_base: LoopWindow,
 }
 
 impl Player {
@@ -605,6 +629,14 @@ impl Player {
             natural: false,
             live: None,
             channel_mask: 0,
+            speed: 1.0,
+            pad_active: false,
+            pad_prev_looping: false,
+            pad_prev_natural: false,
+            pad_base: LoopWindow {
+                start: 0.0,
+                end: 0.0,
+            },
         })
     }
 
@@ -625,6 +657,8 @@ impl Player {
     ) {
         self.stop_live();
         self.sink.stop();
+        self.pad_active = false;
+        self.cancel_queued_loop();
         self.channel_mask = 0;
         self.stream_spec = stream;
         self.natural = natural;
@@ -791,6 +825,208 @@ impl Player {
     pub fn cancel_queued_loop(&self) {
         self.shared.next_start.store(0, Ordering::Relaxed);
         self.shared.next_end.store(0, Ordering::Relaxed);
+        if let Ok(mut q) = self.shared.pad_queue.lock() {
+            q.clear();
+        }
+    }
+
+    fn slice_samples(&self, w: LoopWindow) -> (u64, u64) {
+        let to_samples = |s: f64| {
+            let frames = (s.clamp(0.0, self.total.max(0.0)) * self.rate as f64).round() as u64;
+            frames * self.channels as u64
+        };
+        let mut start = w.start.clamp(0.0, self.total.max(0.0));
+        let mut end = w.end.clamp(0.0, self.total.max(0.0));
+        if end < start {
+            std::mem::swap(&mut start, &mut end);
+        }
+        (to_samples(start), to_samples(end))
+    }
+
+    /// Pousse une tranche dans la file des pads (consommée à la couture).
+    fn push_pad_slice(&self, w: LoopWindow) {
+        let (s, e) = self.slice_samples(w);
+        if e > s {
+            if let Ok(mut q) = self.shared.pad_queue.lock() {
+                if q.len() < 64 {
+                    q.push_back((s, e));
+                }
+            }
+        }
+    }
+
+    /// Nombre de tranches en attente dans la file des pads.
+    pub fn pad_queue_len(&self) -> usize {
+        self.shared.pad_queue.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    pub fn pad_active(&self) -> bool {
+        self.pad_active
+    }
+
+    /// Entre en mode pad rythmique : la tranche `slices[clicked]` est jouée en
+    /// boucle, et si la musique joue déjà dans une autre tranche, le clic est
+    /// programmé pour la **couture suivante** (décalage en rythme, à
+    /// l'échantillon près, sans couper la musique en cours). Un pad cliqué en
+    /// pause ou à l'arrêt démarre immédiatement sa tranche.
+    pub fn pad_enter(&mut self, base: LoopWindow, slices: &[LoopWindow], clicked: usize) -> bool {
+        if self.pcm.is_none() || slices.is_empty() || clicked >= slices.len() {
+            return false;
+        }
+        let mut base_start = base.start.clamp(0.0, self.total.max(0.0));
+        let mut base_end = base.end.clamp(0.0, self.total.max(0.0));
+        if base_end < base_start {
+            std::mem::swap(&mut base_start, &mut base_end);
+        }
+        let base = LoopWindow {
+            start: base_start,
+            end: base_end,
+        };
+        if !self.pad_active {
+            self.pad_prev_looping = self.looping;
+            self.pad_prev_natural = self.natural;
+            self.pad_base = base;
+            self.pad_active = true;
+        }
+        let live = self.live.is_some();
+        let was_paused = self.paused;
+        let active = (live || !self.sink.empty()) && !was_paused;
+        let current_pos = self.position_abs();
+        let pos_in_base = if live {
+            // en flux live la position n'est pas repliée : on la replie sur la base
+            let len = (base.end - base.start).max(0.001);
+            base.start + (current_pos - base.start).rem_euclid(len)
+        } else {
+            current_pos
+        };
+        self.cancel_queued_loop();
+        self.cancel_queued_segment();
+        self.shared.stop.store(0, Ordering::Relaxed);
+        self.looping = true;
+        self.paused = false;
+
+        let (cur_idx, start_pos, queue_click) = if active {
+            if let Some(i) = slices.iter().position(|s| {
+                pos_in_base >= s.start - 1e-4 && pos_in_base < s.end - 1e-4
+            }) {
+                (i, pos_in_base, true)
+            } else {
+                (clicked, slices[clicked].start, false)
+            }
+        } else {
+            (clicked, slices[clicked].start, false)
+        };
+        let cur = slices[cur_idx];
+        let (cs, ce) = self.slice_samples(cur);
+        self.shared.loop_start.store(cs, Ordering::Relaxed);
+        self.shared.loop_end.store(ce, Ordering::Relaxed);
+        self.shared.looping.store(true, Ordering::Relaxed);
+        // réinjecter la source si on vient du flux live, d'une pause, d'une
+        // source finie ou d'une position hors de la tranche visée
+        let need_restart = live
+            || self.sink.empty()
+            || !active
+            || (start_pos - pos_in_base).abs() > 0.002;
+        if need_restart {
+            if live {
+                self.stop_live();
+            }
+            self.sink.stop();
+            self.queue_from(start_pos);
+            self.shared.loop_start.store(cs, Ordering::Relaxed);
+            self.shared.loop_end.store(ce, Ordering::Relaxed);
+            self.shared.looping.store(true, Ordering::Relaxed);
+            self.sink.play();
+        }
+        if queue_click {
+            self.push_pad_slice(slices[clicked]);
+        }
+        true
+    }
+
+    /// Clique un pad pendant le mode pad : la tranche s'enchaîne à la couture
+    /// suivante (file FIFO). En pause ou sortie vide, elle démarre tout de suite.
+    pub fn pad_trigger(&mut self, slice: LoopWindow) -> bool {
+        if !self.pad_active || self.pcm.is_none() {
+            return false;
+        }
+        if self.paused || self.sink.empty() || self.live.is_some() {
+            self.stop_live();
+            self.cancel_queued_loop();
+            self.cancel_queued_segment();
+            self.shared.stop.store(0, Ordering::Relaxed);
+            self.looping = true;
+            self.paused = false;
+            let (s, e) = self.slice_samples(slice);
+            if e <= s {
+                return false;
+            }
+            self.shared.loop_start.store(s, Ordering::Relaxed);
+            self.shared.loop_end.store(e, Ordering::Relaxed);
+            self.shared.looping.store(true, Ordering::Relaxed);
+            self.sink.stop();
+            self.queue_from(slice.start);
+            self.shared.loop_start.store(s, Ordering::Relaxed);
+            self.shared.loop_end.store(e, Ordering::Relaxed);
+            self.shared.looping.store(true, Ordering::Relaxed);
+            self.sink.play();
+            return true;
+        }
+        self.push_pad_slice(slice);
+        true
+    }
+
+    /// Sort du mode pad : restaure la fenêtre de boucle d'origine et, si la
+    /// piste bouclait naturellement, reprend le flux zxtune à la position
+    /// courante.
+    pub fn pad_leave(&mut self) {
+        if !self.pad_active {
+            return;
+        }
+        self.pad_active = false;
+        let base = self.pad_base;
+        let restore_looping = self.pad_prev_looping;
+        let restore_natural = self.pad_prev_natural;
+        self.cancel_queued_loop();
+        self.cancel_queued_segment();
+        self.shared.stop.store(0, Ordering::Relaxed);
+        let len = (base.end - base.start).max(0.001);
+        let pos = base.start + (self.position_abs() - base.start).rem_euclid(len);
+        let (bs, be) = self.slice_samples(base);
+        self.shared.loop_start.store(bs, Ordering::Relaxed);
+        self.shared.loop_end.store(be, Ordering::Relaxed);
+        self.looping = restore_looping;
+        self.natural = restore_natural;
+        self.shared
+            .looping
+            .store(restore_looping && base.end > base.start, Ordering::Relaxed);
+        if restore_looping && restore_natural && self.stream_spec.is_some() && self.pcm.is_some() {
+            let pos = pos.clamp(base.start, base.end);
+            if self.start_live(pos) {
+                if self.paused {
+                    self.sink.pause();
+                }
+                return;
+            }
+        }
+        if self.sink.empty() && self.pcm.is_some() && restore_looping {
+            self.queue_from(pos);
+            self.sink.play();
+            if self.paused {
+                self.sink.pause();
+            }
+        }
+    }
+
+    /// Vitesse de lecture (0,25 à 2,0 ; 1,0 = normale). Le changement de
+    /// hauteur suit la vitesse (comportement rodio), comme une platine vinyle.
+    pub fn set_speed(&mut self, v: f32) {
+        self.speed = v.clamp(0.25, 2.0);
+        self.sink.set_speed(self.speed);
+    }
+
+    pub fn speed(&self) -> f32 {
+        self.speed
     }
 
     /// Programme le segment suivant d'une suite : la source y saute à la fin du
@@ -1528,6 +1764,41 @@ mod tests {
         // plus rien de programmé : la source s'arrête à la fin du segment
         assert!((&mut src).next().is_none());
     }
+    /// File de pads : plusieurs tranches cliquées d'avance s'enchaînent à la
+    /// couture dans l'ordre, puis la dernière se répète.
+    #[test]
+    fn file_de_pads_enchaine_dans_l_ordre() {
+        let data: Arc<Vec<f32>> = Arc::new((0..2000).map(|i| i as f32).collect());
+        let sh = shared(0, 300);
+        {
+            let mut q = sh.pad_queue.lock().unwrap();
+            q.push_back((600, 900));
+            q.push_back((1200, 1500));
+        }
+        let mut src = LoopSource {
+            data,
+            channels: 1,
+            rate: 1000,
+            pos: 0,
+            head: 0,
+            shared: sh.clone(),
+            xfade: 0,
+            seam_skip: 0,
+        };
+        let got: Vec<f32> = (0..900).map(|_| src.next().expect("pas de trou")).collect();
+        assert_eq!(got[0], 0.0);
+        assert_eq!(got[299], 299.0);
+        assert_eq!(got[300], 600.0, "premier pad programmé");
+        assert_eq!(got[599], 899.0);
+        assert_eq!(got[600], 1200.0, "second pad programmé");
+        assert_eq!(got[899], 1499.0);
+        let suite: Vec<f32> = (0..300).map(|_| src.next().expect("boucle")).collect();
+        assert_eq!(suite[0], 1200.0, "dernier pad répété");
+        assert_eq!(suite[299], 1499.0);
+        assert!(sh.turns.load(Ordering::Relaxed) >= 3);
+        assert_eq!(src.shared.pad_queue.lock().unwrap().len(), 0);
+    }
+
     /// Le flux live enroule sa position et suit les seeks : la génération
     /// change, le tampon local est jeté, la position repart de la cible.
     #[test]

@@ -1,5 +1,6 @@
 //! RetroPlayer — GUI egui : navigation joshw.info, lecture rodio, export MP3/FLAC.
 
+mod activity;
 mod meter;
 mod theme;
 mod widgets;
@@ -24,8 +25,13 @@ use retroplayer_core::model::{Entry, LoopWindow, Track};
 use retroplayer_core::player::Player;
 use retroplayer_core::{joshw, util};
 
+use crate::activity::ChannelActivity;
 use crate::meter::ChannelMeter;
-use crate::widgets::{TimelineView, channel_strip, paint_eq, paint_spinner, pill_button, tab_button, timeline, transport_play};
+use crate::widgets::{
+    PadTile, TimelineView, brand_mark, channel_map, channel_map_height, channel_strip,
+    indicator_dot, pad_tile, paint_eq, paint_spinner, pill_button, tab_button, timeline,
+    transport_play,
+};
 
 fn main() -> eframe::Result<()> {
     // icône de la fenêtre (barre des tâches) : pixel-art embarquée,
@@ -87,6 +93,8 @@ enum Msg {
     ),
     /// Durée / fenêtre de boucle mesurées pour une piste (entry, ordinal).
     Timing(i64, usize, Option<f64>, Option<(f64, f64)>),
+    /// BPM estimé pour la génération de piste `gen` (0 = aucune estimation).
+    Bpm(u64, Option<f64>),
     Converted(PathBuf),
     Deleted(i64, u64),
     ReloadDb,
@@ -199,6 +207,41 @@ struct App {
     pending_delete: Option<i64>,
     scroll_to_selected: bool,
     probe_cancel: Arc<AtomicBool>,
+    /// Archive en cours de téléchargement/extraction (double-clic) : affichée
+    /// avec un spinner et la progression dans la liste, le lecteur et au centre.
+    opening_id: Option<i64>,
+    opening_title: Option<String>,
+
+    /// PCM de la piste en lecture (clone Arc), métadonnées pour recalculer la
+    /// waveform/le plan d'activité quand la fenêtre de boucle change.
+    pcm: Option<Arc<Vec<f32>>>,
+    pcm_channels: u16,
+    pcm_rate: u32,
+    pcm_total: f64,
+    pcm_track: Option<(PathBuf, u32)>,
+    /// Fenêtre de boucle logique (hors mode pad) : axe, export, en-tête.
+    loop_window: LoopWindow,
+    activity: Option<ChannelActivity>,
+    activity_axis: (f64, f64),
+    bpm: Option<f64>,
+    track_gen: u64,
+
+    /// Vitesse de lecture (1.0 = normale), persistante entre pistes.
+    speed: f32,
+
+    /// Pad rythmique : découpe de la boucle affichée en parties égales.
+    pad_open: bool,
+    pad_parts: usize,
+    pad_auto: bool,
+    pad_auto_slices: Vec<LoopWindow>,
+    pad_auto_base: (f64, f64),
+    pad_active: bool,
+    pad_base: LoopWindow,
+    pad_slices: Vec<LoopWindow>,
+    pad_peaks: Vec<Vec<f32>>,
+    pad_slices_key: (f64, f64, usize),
+    pad_pending: Vec<usize>,
+    pad_turn_seen: u64,
 }
 
 impl App {
@@ -282,6 +325,37 @@ impl App {
             pending_delete: None,
             scroll_to_selected: false,
             probe_cancel: Arc::new(AtomicBool::new(false)),
+            opening_id: None,
+            opening_title: None,
+            pcm: None,
+            pcm_channels: 2,
+            pcm_rate: 44_100,
+            pcm_total: 0.0,
+            pcm_track: None,
+            loop_window: LoopWindow {
+                start: 0.0,
+                end: 0.0,
+            },
+            activity: None,
+            activity_axis: (0.0, 0.0),
+            bpm: None,
+            track_gen: 0,
+            speed: 1.0,
+            pad_open: false,
+            pad_parts: 16,
+            pad_auto: false,
+            pad_auto_slices: Vec::new(),
+            pad_auto_base: (0.0, 0.0),
+            pad_active: false,
+            pad_base: LoopWindow {
+                start: 0.0,
+                end: 0.0,
+            },
+            pad_slices: Vec::new(),
+            pad_peaks: Vec::new(),
+            pad_slices_key: (0.0, 0.0, 0),
+            pad_pending: Vec::new(),
+            pad_turn_seen: 0,
         };
         app.refresh_cached();
         app
@@ -359,6 +433,8 @@ impl App {
                 Msg::Progress(p) => self.progress = p,
                 Msg::Tracks(tracks, composer, album, entry) => {
                     self.refresh_cached();
+                    self.opening_id = None;
+                    self.opening_title = None;
                     let need = tracks
                         .iter()
                         .any(|t| t.length.is_none() || t.loop_end.is_none());
@@ -387,6 +463,8 @@ impl App {
                 }
                 Msg::Playing(tracks, ordinal, decoded, composer, album, entry) => {
                     self.refresh_cached();
+                    self.opening_id = None;
+                    self.opening_title = None;
                     let stream_track = tracks
                         .get(ordinal)
                         .map(|t| (t.file.clone(), t.subsong))
@@ -468,21 +546,43 @@ impl App {
                     };
                     let looping = self.looping;
                     let volume = self.volume;
-                    let axis = axis_end(looping, track_len, w, decoded.total);
-                    self.waveform = waveform_peaks(&decoded.pcm, decoded.channels, decoded.rate, axis, 560);
-                    self.channel_names = decoded.channels_names.clone();
+                    let speed = self.speed;
+                    let pcm = decoded.pcm.clone();
+                    let channels = decoded.channels;
+                    let rate = decoded.rate;
+                    let total = decoded.total;
+                    let names = decoded.channels_names.clone();
+                    let source_track = stream_track.clone().unwrap_or_else(|| {
+                        let t = &self.tracks[ordinal];
+                        (t.file.clone(), t.subsong)
+                    });
+                    self.pcm = Some(pcm);
+                    self.pcm_channels = channels;
+                    self.pcm_rate = rate;
+                    self.pcm_total = total;
+                    self.pcm_track = Some(source_track.clone());
+                    self.loop_window = w;
+                    self.channel_names = names;
                     self.channel_mask = 0;
+                    self.bpm = None;
+                    self.track_gen = self.track_gen.wrapping_add(1);
+                    self.activity = None;
+                    self.activity_axis = (0.0, 0.0);
+                    self.pad_active = false;
+                    self.pad_pending.clear();
+                    self.pad_slices_key = (0.0, 0.0, 0);
+                    self.pad_slices.clear();
+                    self.pad_peaks.clear();
+                    self.pad_auto = false;
+                    self.pad_auto_slices.clear();
+                    self.pad_auto_base = (0.0, 0.0);
                     self.meter = if self.channel_names.is_empty() {
                         None
                     } else {
-                        let (file, subsong) = stream_track.clone().unwrap_or_else(|| {
-                            let t = &self.tracks[ordinal];
-                            (t.file.clone(), t.subsong)
-                        });
                         Some(ChannelMeter::start(
-                            file,
-                            subsong,
-                            decoded.rate,
+                            source_track.0,
+                            source_track.1,
+                            rate,
                             self.channel_names.len(),
                         ))
                     };
@@ -502,11 +602,13 @@ impl App {
                             );
                             player.set_volume(volume);
                             player.set_channel_mask(0);
+                            player.set_speed(speed);
                             status = format!("Lecture — {origin}");
                         }
                         None => status = "Sortie audio indisponible".into(),
                     }
                     self.status = status;
+                    self.refresh_view(true);
                 }
                 Msg::Deleted(id, bytes) => {
                     if self.tracks_entry.as_ref().map(|e| e.id) == Some(id) {
@@ -520,6 +622,11 @@ impl App {
                     self.status = format!("{} libérés (archive #{id})", fmt_size(bytes));
                     self.refresh_cached();
                     self.pending_delete = None;
+                }
+                Msg::Bpm(gen, bpm) => {
+                    if gen == self.track_gen {
+                        self.bpm = bpm;
+                    }
                 }
                 Msg::Converted(p) => {
                     self.busy = false;
@@ -536,6 +643,8 @@ impl App {
                 Msg::Error(e) => {
                     self.busy = false;
                     self.loading_track = None;
+                    self.opening_id = None;
+                    self.opening_title = None;
                     self.status = format!("Erreur : {e}");
                 }
             }
@@ -617,6 +726,8 @@ impl App {
         self.ab_msg = None;
         self.busy = true;
         self.progress = 0.0;
+        self.opening_id = Some(entry.id);
+        self.opening_title = Some(entry.display_name());
         self.status = "Ouverture de l'archive…".into();
         let _ = self.job_tx.send(Job::Open(entry));
     }
@@ -640,6 +751,270 @@ impl App {
         let _ = self.job_tx.send(Job::Play { entry, ordinal });
     }
 
+    /// Axe temporel affiché : en boucle, la fenêtre de boucle seule (fin de
+    /// boucle au bord droit, waveform de la boucle, pas du rendu complet) ; en
+    /// mode pad, la boucle de base découpée.
+    fn displayed_axis(&self) -> (f64, f64) {
+        if self.pad_active {
+            (self.pad_base.start, self.pad_base.end)
+        } else {
+            display_axis(self.looping, self.loop_window, self.pcm_total)
+        }
+    }
+
+    /// Recalcule la waveform et le plan d'activité des canaux pour l'axe
+    /// courant ; relance le BPM et l'analyse des canaux si l'axe a changé.
+    fn refresh_view(&mut self, force: bool) {
+        let Some(pcm) = self.pcm.clone() else {
+            self.waveform.clear();
+            self.activity = None;
+            return;
+        };
+        let (a, b) = self.displayed_axis();
+        if b > a + 0.01 {
+            self.waveform =
+                waveform_range(&pcm, self.pcm_channels, self.pcm_rate, a, b, 560);
+        } else {
+            self.waveform.clear();
+        }
+        let changed = force
+            || (self.activity_axis.0 - a).abs() > 0.01
+            || (self.activity_axis.1 - b).abs() > 0.01;
+        if !changed {
+            return;
+        }
+        self.activity_axis = (a, b);
+        self.activity = if self.channel_names.is_empty() || b <= a + 0.05 {
+            None
+        } else if let Some((file, subsong)) = self.pcm_track.clone() {
+            Some(ChannelActivity::start(
+                file,
+                subsong,
+                self.pcm_rate,
+                self.channel_names.len(),
+                a,
+                b - a,
+            ))
+        } else {
+            None
+        };
+        self.bpm = None;
+        if b > a + 1.0 {
+            let gen = self.track_gen;
+            let tx = self.msg_tx.clone();
+            let pcm2 = pcm.clone();
+            let ch = self.pcm_channels;
+            let rate = self.pcm_rate;
+            std::thread::spawn(move || {
+                let bpm = retroplayer_core::tempo::estimate(&pcm2, ch, rate, a, b);
+                let _ = tx.send(Msg::Bpm(gen, bpm));
+            });
+        }
+    }
+
+    fn sync_pad_turns(&mut self) {
+        if !self.pad_active {
+            return;
+        }
+        let Some(player) = self.player.as_ref() else {
+            return;
+        };
+        let turns = player.loop_turns();
+        if turns > self.pad_turn_seen {
+            let mut extra = (turns - self.pad_turn_seen) as usize;
+            self.pad_turn_seen = turns;
+            while extra > 0 && !self.pad_pending.is_empty() {
+                self.pad_pending.remove(0);
+                extra -= 1;
+            }
+        } else if turns < self.pad_turn_seen {
+            self.pad_turn_seen = turns;
+        }
+    }
+
+    /// (Re)découpe la boucle affichée en `pad_parts` parties égales et calcule
+    /// la mini-waveform de chaque tuile.
+    fn ensure_pad_slices(&mut self) {
+        let base = if self.pad_active {
+            self.pad_base
+        } else {
+            let (a, b) = self.displayed_axis();
+            LoopWindow { start: a, end: b }
+        };
+        let parts = self.pad_parts.max(1);
+        let use_auto = self.pad_auto
+            && self.pad_auto_base == (base.start, base.end)
+            && !self.pad_auto_slices.is_empty();
+        let key = (base.start, base.end, if use_auto { 0 } else { parts });
+        let want_len = if use_auto {
+            self.pad_auto_slices.len()
+        } else {
+            parts
+        };
+        if key == self.pad_slices_key && self.pad_slices.len() == want_len {
+            return;
+        }
+        if self.pad_active {
+            self.leave_pad();
+        }
+        let mut slices = if use_auto {
+            self.pad_auto_slices.clone()
+        } else {
+            let len = (base.end - base.start).max(0.0);
+            let mut v = Vec::with_capacity(parts);
+            for i in 0..parts {
+                let s = base.start + len * i as f64 / parts as f64;
+                let e = base.start + len * (i + 1) as f64 / parts as f64;
+                v.push(LoopWindow { start: s, end: e });
+            }
+            v
+        };
+        slices.retain(|s| s.end > s.start + 0.001);
+        let pcm = self.pcm.clone();
+        self.pad_peaks = slices
+            .iter()
+            .map(|s| match &pcm {
+                Some(p) => waveform_range(
+                    p,
+                    self.pcm_channels,
+                    self.pcm_rate,
+                    s.start,
+                    s.end,
+                    64,
+                ),
+                None => Vec::new(),
+            })
+            .collect();
+        self.pad_slices = slices;
+        self.pad_slices_key = key;
+        self.pad_pending.clear();
+    }
+
+    fn leave_pad(&mut self) {
+        if !self.pad_active {
+            return;
+        }
+        if let Some(p) = self.player.as_mut() {
+            p.pad_leave();
+        }
+        self.pad_active = false;
+        self.pad_pending.clear();
+        self.refresh_view(false);
+    }
+
+    fn toggle_pad_view(&mut self, open: bool) {
+        if open {
+            if self.pcm.is_none() {
+                self.status = "Joue une piste pour ouvrir le pad rythmique".into();
+                return;
+            }
+            self.pad_open = true;
+            self.ensure_pad_slices();
+        } else {
+            self.pad_open = false;
+            self.leave_pad();
+        }
+    }
+
+    /// Découpe automatique sur les attaques (style Fruity Slicer / Serato
+    /// Sample) : remplace la grille régulière par les tranches détectées.
+    fn auto_slice_pad(&mut self) {
+        let Some(pcm) = self.pcm.clone() else {
+            return;
+        };
+        let (a, b) = self.displayed_axis();
+        let bounds = retroplayer_core::slice::detect_slices(
+            &pcm,
+            self.pcm_channels,
+            self.pcm_rate,
+            a,
+            b,
+            32,
+        );
+        if bounds.len() < 3 {
+            self.status = "Découpe auto : aucune attaque nette détectée (grille régulière gardée)".into();
+            return;
+        }
+        let slices: Vec<LoopWindow> = bounds
+            .windows(2)
+            .filter_map(|w| {
+                (w[1] > w[0] + 0.001).then_some(LoopWindow {
+                    start: w[0],
+                    end: w[1],
+                })
+            })
+            .collect();
+        if slices.len() < 2 {
+            self.status = "Découpe auto : aucune attaque nette détectée".into();
+            return;
+        }
+        self.leave_pad();
+        let n = slices.len();
+        self.pad_auto = true;
+        self.pad_auto_slices = slices;
+        self.pad_auto_base = (a, b);
+        self.pad_slices_key = (0.0, 0.0, 0);
+        self.ensure_pad_slices();
+        self.status = format!("Découpe auto : {n} tranches sur les attaques");
+    }
+
+    /// Clique un pad : le premier clic entre en mode pad (en rythme, à la
+    /// couture de la tranche courante), les suivants s'enfilent dans l'ordre.
+    fn trigger_pad(&mut self, idx: usize) {
+        if self.pcm.is_none() {
+            return;
+        }
+        self.ensure_pad_slices();
+        if idx >= self.pad_slices.len() {
+            return;
+        }
+        let slices = self.pad_slices.clone();
+        let base = LoopWindow {
+            start: slices.first().map(|s| s.start).unwrap_or(0.0),
+            end: slices.last().map(|s| s.end).unwrap_or(0.0),
+        };
+        let Some(player) = self.player.as_mut() else {
+            return;
+        };
+        if !self.pad_active {
+            if player.pad_enter(base, &slices, idx) {
+                self.pad_active = true;
+                self.pad_base = base;
+                self.pad_pending.clear();
+                self.pad_turn_seen = player.loop_turns();
+                if player.pad_queue_len() > 0 {
+                    self.pad_pending.push(idx);
+                }
+                self.status = format!(
+                    "Pad {} — {}",
+                    idx + 1,
+                    if self.pad_pending.is_empty() {
+                        "lecture"
+                    } else {
+                        "en attente du temps"
+                    }
+                );
+            }
+        } else {
+            let immediate = player.is_paused() || player.exhausted();
+            if player.pad_trigger(slices[idx]) {
+                if immediate {
+                    self.pad_pending.clear();
+                    self.pad_turn_seen = player.loop_turns();
+                    self.status = format!("Pad {} — lecture", idx + 1);
+                } else {
+                    self.pad_pending.push(idx);
+                    self.status = format!(
+                        "Pad {} — en file ({})",
+                        idx + 1,
+                        self.pad_pending.len()
+                    );
+                }
+            }
+        }
+        self.sync_pad_turns();
+    }
+
     // ------------------------------------------------------------ UI
 
     fn style(&mut self, ctx: &egui::Context) {
@@ -654,47 +1029,94 @@ impl App {
         if ctx.memory(|m| m.focused().is_some()) {
             return;
         }
-        let (space, left, right, l, r) = ctx.input(|i| {
+        let (space, left, right, l, r, p) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Space),
                 i.key_pressed(egui::Key::ArrowLeft),
                 i.key_pressed(egui::Key::ArrowRight),
                 i.key_pressed(egui::Key::L),
                 i.key_pressed(egui::Key::R),
+                i.key_pressed(egui::Key::P),
             )
         });
-        let Some(player) = self.player.as_mut() else {
+        // pad rythmique : touches 1-4 / QWER / ASDF / ZXCV = 16 pads
+        let mut pad_hit: Option<usize> = None;
+        if self.pad_open && self.pcm.is_some() {
+            const KEYS: [egui::Key; 16] = [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Q,
+                egui::Key::W,
+                egui::Key::E,
+                egui::Key::R,
+                egui::Key::A,
+                egui::Key::S,
+                egui::Key::D,
+                egui::Key::F,
+                egui::Key::Z,
+                egui::Key::X,
+                egui::Key::C,
+                egui::Key::V,
+            ];
+            ctx.input(|i| {
+                for (k, key) in KEYS.iter().enumerate() {
+                    if i.key_pressed(*key) {
+                        pad_hit = Some(k);
+                    }
+                }
+            });
+        }
+        if p {
+            let open = !self.pad_open;
+            self.toggle_pad_view(open);
+        }
+        if let Some(idx) = pad_hit {
+            self.trigger_pad(idx);
             return;
-        };
+        }
         if space {
-            player.toggle_pause();
+            if let Some(player) = self.player.as_mut() {
+                player.toggle_pause();
+            }
         }
-        if left {
-            let t = (player.position() - 5.0).max(0.0);
-            player.seek(t);
-        }
-        if right {
-            let t = (player.position() + 5.0).min(player.total());
-            player.seek(t);
+        if left || right || r {
+            self.leave_pad();
+            let axis_start = self.displayed_axis().0;
+            if let Some(player) = self.player.as_mut() {
+                if left {
+                    let t = (player.position() - 5.0).max(0.0);
+                    player.seek(t);
+                }
+                if right {
+                    let t = (player.position() + 5.0).min(player.total());
+                    player.seek(t);
+                }
+                if r {
+                    player.seek(axis_start);
+                }
+            }
         }
         if l {
-            let on = !player.looping();
-            player.set_looping(on);
+            self.leave_pad();
+            let on = !self.looping;
+            if let Some(player) = self.player.as_mut() {
+                player.set_looping(on);
+            }
             self.looping = on;
+            self.refresh_view(false);
             self.status = if on {
                 "Lecture — boucle active".into()
             } else {
                 "Lecture — boucle coupée".into()
             };
         }
-        if r {
-            player.seek(0.0);
-        }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("◆").color(theme::ACCENT).size(17.0));
+            brand_mark(ui);
             ui.label(RichText::new("RetroPlayer").strong().size(17.0));
             ui.add_space(8.0);
             if tab_button(ui, "Catalogue", self.view == View::Catalogue).clicked() {
@@ -727,7 +1149,7 @@ impl App {
                         self.focus_search = false;
                     }
                     if !self.query.is_empty()
-                        && ui.small_button("✕").on_hover_text("effacer").clicked()
+                        && ui.small_button("x").on_hover_text("effacer").clicked()
                     {
                         self.query.clear();
                     }
@@ -795,7 +1217,7 @@ impl App {
                         .width(170.0)
                         .show_ui(ui, |ui| {
                             for (s, label) in [
-                                (SortBy::Name, "nom (A→Z)"),
+                                (SortBy::Name, "nom (A-Z)"),
                                 (SortBy::Console, "console puis nom"),
                                 (SortBy::Date, "date (récent d'abord)"),
                             ] {
@@ -853,19 +1275,35 @@ impl App {
             ui.label(RichText::new(&self.status).size(11.5));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.busy {
-                    ui.label(
-                        RichText::new(format!("{:.0} %", self.progress * 100.0))
-                            .small()
-                            .monospace()
-                            .color(theme::ACCENT),
-                    );
-                    ui.add(
-                        egui::ProgressBar::new(self.progress)
-                            .desired_width(140.0)
-                            .desired_height(6.0)
-                            .fill(theme::ACCENT)
-                            .animate(true),
-                    );
+                    let t = ui.ctx().input(|i| i.time);
+                    if self.progress >= 0.0 {
+                        ui.label(
+                            RichText::new(format!("{:.0} %", self.progress * 100.0))
+                                .small()
+                                .monospace()
+                                .color(theme::ACCENT),
+                        );
+                        ui.add(
+                            egui::ProgressBar::new(self.progress.clamp(0.0, 1.0))
+                                .desired_width(180.0)
+                                .desired_height(6.0)
+                                .fill(theme::ACCENT)
+                                .animate(true),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("en cours")
+                                .small()
+                                .color(theme::ACCENT),
+                        );
+                        ui.add(
+                            egui::ProgressBar::new(((t * 0.55) % 1.0) as f32)
+                                .desired_width(180.0)
+                                .desired_height(6.0)
+                                .fill(theme::ACCENT)
+                                .animate(true),
+                        );
+                    }
                 }
                 if let Some(m) = &self.ab_msg {
                     ui.label(RichText::new(m).small().color(theme::LOOP));
@@ -914,6 +1352,9 @@ impl App {
                 let row = &self.rows[ei];
                 let selected = self.selected == Some(ei);
                 let cached = self.is_cached(entry.id).is_some();
+                let opening = self.opening_id == Some(entry.id);
+                let progress = self.progress.clamp(0.0, 1.0);
+                let now = ui.ctx().input(|i| i.time);
 
                 let (rect, resp) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), row_h - 2.0),
@@ -921,7 +1362,9 @@ impl App {
                 );
                 let hovered = resp.hovered();
                 let painter = ui.painter_at(rect);
-                let bg = if selected {
+                let bg = if opening {
+                    theme::LOOP_SOFT
+                } else if selected {
                     accent
                 } else if hovered {
                     theme::CARD_HI
@@ -931,7 +1374,25 @@ impl App {
                 if bg != Color32::TRANSPARENT {
                     painter.rect_filled(rect, CornerRadius::same(7), bg);
                 }
-                if selected {
+                if opening {
+                    painter.rect_filled(
+                        Rect::from_min_size(rect.left_top(), Vec2::new(3.0, rect.height())),
+                        CornerRadius::same(2),
+                        theme::LOOP,
+                    );
+                    // fine barre de progression en bas de la ligne
+                    let bw = rect.width() * progress;
+                    if bw > 1.0 {
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(rect.left(), rect.bottom() - 2.5),
+                                Vec2::new(bw, 2.5),
+                            ),
+                            CornerRadius::same(1),
+                            theme::LOOP,
+                        );
+                    }
+                } else if selected {
                     painter.rect_filled(
                         Rect::from_min_size(rect.left_top(), Vec2::new(3.0, rect.height())),
                         CornerRadius::same(2),
@@ -964,10 +1425,15 @@ impl App {
                     );
                     x += 13.0;
                 }
-                let avail_w = rect.right() - x - 8.0;
+                let mut avail_w = rect.right() - x - 8.0;
+                if opening {
+                    avail_w -= 54.0;
+                }
                 let max_chars = ((avail_w / 6.8).floor() as usize).max(8);
                 let title = truncate_chars(&row.title, max_chars);
-                let color = if selected || hovered {
+                let color = if opening {
+                    theme::LOOP
+                } else if selected || hovered {
                     strong
                 } else {
                     Color32::from_rgb(0xd2, 0xda, 0xe8)
@@ -979,13 +1445,34 @@ impl App {
                     FontId::new(13.0, FontFamily::Proportional),
                     color,
                 );
+                if opening {
+                    let sx = rect.right() - 46.0;
+                    paint_spinner(
+                        &painter,
+                        Pos2::new(sx, rect.center().y),
+                        5.0,
+                        now,
+                        theme::LOOP,
+                    );
+                    painter.text(
+                        Pos2::new(sx + 9.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        if self.progress >= 0.0 {
+                            format!("{:.0}%", self.progress * 100.0)
+                        } else {
+                            "…".to_string()
+                        },
+                        FontId::new(10.5, FontFamily::Monospace),
+                        theme::LOOP,
+                    );
+                }
                 if hovered {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                if resp.clicked() {
+                if resp.clicked() && !opening {
                     click = Some(ei);
                 }
-                if resp.double_clicked() {
+                if resp.double_clicked() && !opening {
                     dbl = Some(ei);
                 }
                 resp.on_hover_text(format!(
@@ -1184,6 +1671,80 @@ impl App {
             );
         }
         ui.add_space(8.0);
+
+        if let Some(opening) = self.opening_title.clone() {
+            let t = ui.ctx().input(|i| i.time);
+            ui.add_space(48.0);
+            ui.vertical_centered(|ui| {
+                Frame::new()
+                    .fill(theme::CARD)
+                    .stroke(Stroke::new(1.0, theme::LOOP.gamma_multiply(0.5)))
+                    .corner_radius(14)
+                    .inner_margin(Margin::same(22))
+                    .show(ui, |ui| {
+                        ui.set_max_width(440.0);
+                        ui.horizontal(|ui| {
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::hover());
+                            paint_spinner(
+                                ui.painter(),
+                                r.center(),
+                                8.0,
+                                t,
+                                theme::LOOP,
+                            );
+                            ui.label(
+                                RichText::new("Téléchargement du soundtrack")
+                                    .strong()
+                                    .size(15.0)
+                                    .color(theme::LOOP),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(&opening).strong().size(13.5));
+                        ui.add_space(10.0);
+                        if self.progress >= 0.0 {
+                            ui.add(
+                                ProgressBarInline::new(self.progress.clamp(0.0, 1.0))
+                                    .width(390.0)
+                                    .height(10.0),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{:.0} % · {}",
+                                    self.progress * 100.0,
+                                    self.status
+                                ))
+                                .small()
+                                .color(theme::TEXT),
+                            );
+                        } else {
+                            ui.add(
+                                ProgressBarInline::new(((t * 0.55) % 1.0) as f32)
+                                    .width(390.0)
+                                    .height(10.0),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("{} · en cours…", self.status))
+                                    .small()
+                                    .color(theme::TEXT),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "téléchargement puis extraction 7z : la liste des pistes \
+                                 s'ouvrira ici automatiquement",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                    });
+            });
+            return;
+        }
 
         if self.tracks.is_empty() {
             ui.add_space(36.0);
@@ -1610,7 +2171,7 @@ impl App {
                 ui.add_space(3.0);
                 for (key, desc) in [
                     ("Espace", "lecture / pause"),
-                    ("←  →", "±5 secondes"),
+                    ("<-  ->", "±5 secondes"),
                     ("L", "boucle on/off"),
                     ("R", "retour au début"),
                     ("Ctrl F", "rechercher"),
@@ -1632,6 +2193,214 @@ impl App {
             });
     }
 
+    fn pad_panel(&mut self, ui: &mut egui::Ui) {
+        if self.pcm.is_none() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Aucune piste en lecture").strong().size(15.0));
+                ui.label(
+                    RichText::new(
+                        "Lance une piste depuis la liste des pistes : sa boucle pourra \
+                         être découpée ici en pads rythmiques.",
+                    )
+                    .weak()
+                    .small(),
+                );
+            });
+            return;
+        }
+        self.sync_pad_turns();
+        self.ensure_pad_slices();
+        if self.pad_slices.is_empty() {
+            ui.label(RichText::new("Découpe indisponible (durée nulle)").weak());
+            return;
+        }
+        let title = self.playing_title.clone().unwrap_or_else(|| "—".into());
+        let base_start = self.pad_slices.first().map(|s| s.start).unwrap_or(0.0);
+        let base_end = self.pad_slices.last().map(|s| s.end).unwrap_or(0.0);
+        let parts = self.pad_parts;
+        let auto = self.pad_auto;
+        let bpm = self.bpm;
+        let active = self.pad_active;
+        let slice_len = (base_end - base_start) / self.pad_slices.len().max(1) as f64;
+
+        ui.horizontal(|ui| {
+            theme::section_header(ui, "PAD RYTHMIQUE");
+            ui.label(
+                RichText::new(format!(
+                    "{}  ·  boucle {} -> {}  ·  {} tranches{}",
+                    title,
+                    util::fmt_time_cs(base_start),
+                    util::fmt_time_cs(base_end),
+                    self.pad_slices.len(),
+                    if auto {
+                        " (auto, attaques)".to_string()
+                    } else {
+                        format!(" de {:.2} s", slice_len)
+                    }
+                ))
+                .small()
+                .weak(),
+            );
+        });
+        ui.add_space(4.0);
+        let mut new_parts: Option<usize> = None;
+        let mut do_auto = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("DÉCOUPE").size(9.5).color(theme::MUTED));
+            if pill_button(ui, "Auto", auto, theme::LOOP, true)
+                .on_hover_text("découper sur les attaques détectées (style Fruity Slicer / Serato Sample)")
+                .clicked()
+            {
+                do_auto = true;
+            }
+            for n in [4usize, 8, 16, 32, 64] {
+                if pill_button(ui, &format!("{n}"), !auto && parts == n, theme::ACCENT, true)
+                    .on_hover_text(format!("découper la boucle en {n} parties égales"))
+                    .clicked()
+                {
+                    new_parts = Some(n);
+                }
+            }
+            ui.separator();
+            ui.label(
+                RichText::new(match bpm {
+                    Some(b) => format!("≈ {b:.0} BPM"),
+                    None => "BPM : analyse…".to_string(),
+                })
+                .small()
+                .monospace()
+                .color(theme::LOOP),
+            );
+            if active {
+                ui.label(
+                    RichText::new("pad actif")
+                        .small()
+                        .color(theme::ACCENT),
+                );
+            }
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Clique plusieurs pads à la suite : ils s'enchaînent au temps suivant \
+                 (couture à l'échantillon près), sans couper le rythme. \
+                 Touches 1-4 / QWER / ASDF / ZXCV.",
+            )
+            .small()
+            .weak(),
+        );
+        if do_auto {
+            self.auto_slice_pad();
+        } else if let Some(n) = new_parts {
+            if n != self.pad_parts || self.pad_auto {
+                self.leave_pad();
+                self.pad_auto = false;
+                self.pad_parts = n;
+                self.pad_slices_key = (0.0, 0.0, 0);
+                self.ensure_pad_slices();
+                self.status = format!("Découpe : {n} parties égales");
+            }
+        }
+        ui.add_space(8.0);
+
+        let slices = self.pad_slices.clone();
+        let peaks = self.pad_peaks.clone();
+        let pending = self.pad_pending.clone();
+        let active_idx = if self.pad_active {
+            self.player.as_ref().and_then(|p| {
+                let w = p.window();
+                self.pad_slices.iter().position(|s| {
+                    (s.start - w.start).abs() < 0.003 && (s.end - w.end).abs() < 0.003
+                })
+            })
+        } else {
+            None
+        };
+        let active_progress = active_idx.and_then(|i| {
+            self.player.as_ref().map(|p| {
+                let s = &self.pad_slices[i];
+                ((p.position() - s.start) / s.len().max(0.001)).clamp(0.0, 1.0) as f32
+            })
+        });
+        let n = slices.len();
+        let cols = if n <= 8 {
+            n.clamp(1, 4)
+        } else if n <= 16 {
+            4
+        } else {
+            8
+        };
+        let rows = (n + cols - 1) / cols;
+        let gap = 8.0f32;
+        let avail_w = ui.available_width();
+        let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(64.0);
+        let avail_h = (ui.available_height() - 8.0).max(160.0);
+        let tile_h = ((avail_h - gap * (rows as f32 - 1.0)) / rows as f32).clamp(46.0, 112.0);
+        const KEYS: [&str; 16] = [
+            "1", "2", "3", "4", "Q", "W", "E", "R", "A", "S", "D", "F", "Z", "X", "C", "V",
+        ];
+        let mut clicked: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("pad_grid")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for row in 0..rows {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for col in 0..cols {
+                            let idx = row * cols + col;
+                            if idx >= n {
+                                break;
+                            }
+                            let duration = slices[idx].len();
+                            let queued = pending
+                                .iter()
+                                .position(|q| *q == idx)
+                                .map(|i| i + 1);
+                            let tile = PadTile {
+                                index: idx,
+                                key_hint: KEYS.get(idx).copied(),
+                                duration,
+                                color: theme::channel_color(idx),
+                                active: active_idx == Some(idx),
+                                progress: if active_idx == Some(idx) {
+                                    active_progress
+                                } else {
+                                    None
+                                },
+                                queued,
+                                peaks: peaks.get(idx).map(|v| v.as_slice()).unwrap_or(&[]),
+                                size: Vec2::new(tile_w, tile_h),
+                            };
+                            let resp = pad_tile(ui, ui.make_persistent_id(("pad", idx)), tile);
+                            if resp.clicked() {
+                                clicked = Some(idx);
+                            }
+                            resp.on_hover_text(format!(
+                                "Pad {} — {:.2} s\ncliquer pour lancer (au prochain temps si la musique tourne)",
+                                idx + 1,
+                                duration
+                            ));
+                        }
+                    });
+                    ui.add_space(gap);
+                }
+            });
+        if let Some(i) = clicked {
+            self.trigger_pad(i);
+        }
+        if !pending.is_empty() {
+            let list: Vec<String> = pending.iter().map(|i| format!("{}", i + 1)).collect();
+            ui.label(
+                RichText::new(format!("file d'attente : {}", list.join(" -> ")))
+                    .small()
+                    .color(theme::LOOP),
+            );
+        }
+    }
+
     fn player_bar(&mut self, ui: &mut egui::Ui) {
         let Some(player) = self.player.as_ref() else {
             ui.add_space(10.0);
@@ -1640,11 +2409,14 @@ impl App {
         };
         let total = player.total();
         let pos = player.position();
-        let window = player.window();
         let looping = player.looping();
         let paused = player.is_paused();
         let volume = player.volume();
         let turns = player.loop_turns();
+        let window = self.loop_window;
+        let (axis_start, axis_end) = self.displayed_axis();
+        let axis_len = (axis_end - axis_start).max(0.001);
+        let pos_in = (pos - axis_start).clamp(0.0, axis_len);
         let track_len = self
             .track_ordinal
             .and_then(|i| self.tracks.get(i))
@@ -1663,7 +2435,6 @@ impl App {
             })
             .unwrap_or_else(|| "—".to_string());
         let archive = self.playing_archive.clone().unwrap_or_default();
-        let axis = axis_end(looping && total > 0.0, track_len, window, total);
         let whole = track_len
             .filter(|l| *l > 1.0)
             .map(|l| l.min(total))
@@ -1703,7 +2474,7 @@ impl App {
                             "boucle : piste entière".to_string()
                         } else {
                             format!(
-                                "boucle {} → {}  ·  {}",
+                                "boucle {} -> {}  ·  {}",
                                 util::fmt_time_cs(window.start),
                                 util::fmt_time_cs(window.end),
                                 util::fmt_time(window.len())
@@ -1712,33 +2483,42 @@ impl App {
                         if let Some(l) = track_len.filter(|l| *l > window.end + 1.0) {
                             text.push_str(&format!("  ·  piste {}", util::fmt_time(l)));
                         }
-                        if turns > 0 {
+                        if self.pad_active {
+                            text.push_str("  ·  pad actif");
+                        } else if turns > 0 {
                             text.push_str(&format!("  ·  tour {}", turns + 1));
                         }
-                        ui.label(RichText::new(format!("● {text}")).small().color(theme::LOOP));
+                        ui.label(RichText::new(text).small().color(theme::LOOP));
+                        indicator_dot(ui, theme::LOOP, true);
                     } else {
-                        ui.label(RichText::new("○ boucle coupée").small().color(theme::MUTED));
+                        ui.label(RichText::new("boucle coupée").small().color(theme::MUTED));
+                        indicator_dot(ui, theme::MUTED, false);
                     }
                 }
             });
         });
 
         // --- ligne 2 : waveform / chargement
-        let mut seek = None;
+        let mut seek: Option<f64> = None;
         if total > 0.0 {
+            let rel = LoopWindow {
+                start: window.start - axis_start,
+                end: window.end - axis_start,
+            };
             let out = timeline(
                 ui,
                 TimelineView {
-                    pos,
-                    total: axis.max(0.001),
-                    window,
+                    pos: pos_in,
+                    total: axis_len,
+                    window: rel,
                     looping,
                     waveform: &self.waveform,
-                    ab_a: self.ab_a,
-                    ab_b: self.ab_b,
+                    ab_a: self.ab_a.map(|v| v - axis_start),
+                    ab_b: self.ab_b.map(|v| v - axis_start),
+                    origin: axis_start,
                 },
             );
-            seek = out.seek;
+            seek = out.seek.map(|t| axis_start + t);
         } else if loading_title.is_some() {
             let w = ui.available_width();
             let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::hover());
@@ -1772,17 +2552,55 @@ impl App {
             ui.add_space(40.0);
         }
 
+        // --- ligne 2b : plan d'activité des canaux (façon playlist FL Studio)
+        if total > 0.0 && !self.channel_names.is_empty() {
+            let rows = self
+                .activity
+                .as_ref()
+                .map(|a| a.rows())
+                .unwrap_or_default();
+            let analyzing = self
+                .activity
+                .as_ref()
+                .map(|a| !a.done())
+                .unwrap_or(false);
+            let rel = LoopWindow {
+                start: window.start - axis_start,
+                end: window.end - axis_start,
+            };
+            let out = channel_map(
+                ui,
+                widgets::ChannelMapView {
+                    rows: &rows,
+                    lanes: self.channel_names.len(),
+                    pos: pos_in,
+                    total: axis_len,
+                    window: rel,
+                    looping,
+                    mask: self.channel_mask,
+                    analyzing,
+                },
+            );
+            if let Some(t) = out.seek {
+                seek = Some(axis_start + t);
+            }
+        }
+
         // --- ligne 3 : transport
         let mut toggle_pause = false;
         let mut toggle_loop = false;
-        let mut jump = None;
+        let mut toggle_pad = false;
+        let mut jump: Option<f64> = None;
         let mut set_a = false;
         let mut set_b = false;
         let mut apply_ab = false;
         let mut vol = None;
+        let mut speed = self.speed;
         let ab_a = self.ab_a;
         let ab_b = self.ab_b;
         let has_ab = ab_a.is_some() || ab_b.is_some();
+        let pad_open = self.pad_open;
+        let can_pad = self.pcm.is_some() && total > 0.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if transport_play(ui, paused, total > 0.0).clicked() {
@@ -1796,16 +2614,16 @@ impl App {
                 .on_hover_text("R — revenir au début")
                 .clicked()
             {
-                jump = Some(0.0);
+                jump = Some(axis_start);
             }
             if ui
                 .add_enabled(
                     total > 0.0,
-                    Button::new(RichText::new("−5 s").size(12.0)).corner_radius(9),
+                    Button::new(RichText::new("-5 s").size(12.0)).corner_radius(9),
                 )
                 .clicked()
             {
-                jump = Some((pos - 5.0).max(0.0));
+                jump = Some((pos - 5.0).max(axis_start));
             }
             if ui
                 .add_enabled(
@@ -1814,13 +2632,19 @@ impl App {
                 )
                 .clicked()
             {
-                jump = Some((pos + 5.0).min(axis));
+                jump = Some((pos + 5.0).min(axis_end));
             }
             if pill_button(ui, "Boucle", looping, theme::LOOP, total > 0.0)
                 .on_hover_text("L — activer / couper la boucle")
                 .clicked()
             {
                 toggle_loop = true;
+            }
+            if pill_button(ui, "Pad", pad_open, theme::ACCENT, can_pad)
+                .on_hover_text("découper la boucle en pads rythmiques (P)")
+                .clicked()
+            {
+                toggle_pad = true;
             }
             ui.separator();
             if ui
@@ -1848,7 +2672,7 @@ impl App {
                 set_b = true;
             }
             if pill_button(ui, "Appliquer", has_ab, theme::ACCENT, total > 0.0 && has_ab)
-                .on_hover_text("boucle la fenêtre A→B et la mémorise pour la piste")
+                .on_hover_text("boucle la fenêtre A-B et la mémorise pour la piste")
                 .clicked()
             {
                 apply_ab = true;
@@ -1869,18 +2693,49 @@ impl App {
                 ui.label(
                     RichText::new(format!(
                         "{} / {}",
-                        util::fmt_time(pos),
-                        util::fmt_time(axis.max(pos))
+                        util::fmt_time(pos_in),
+                        util::fmt_time(axis_len)
                     ))
                     .monospace()
                     .size(12.0)
                     .color(if total > 0.0 { theme::TEXT } else { theme::MUTED }),
                 );
-                ui.add_space(8.0);
+                ui.add_space(6.0);
+                // vitesse : bouton de remise 1x à droite, curseur logarithmique
+                if ui
+                    .add_enabled(
+                        (speed - 1.0).abs() > 0.005,
+                        Button::new(RichText::new("1x").size(11.0))
+                            .corner_radius(8)
+                            .min_size(Vec2::new(30.0, 22.0)),
+                    )
+                    .on_hover_text("remettre la vitesse normale (1x)")
+                    .clicked()
+                {
+                    speed = 1.0;
+                }
+                let _ = ui.add_sized(
+                    [78.0, 18.0],
+                    egui::Slider::new(&mut speed, 0.5..=2.0)
+                        .logarithmic(true)
+                        .show_value(false),
+                );
+                ui.label(
+                    RichText::new(format!("{speed:.2}x"))
+                        .size(10.5)
+                        .monospace()
+                        .color(if (speed - 1.0).abs() > 0.005 {
+                            theme::LOOP
+                        } else {
+                            theme::MUTED
+                        }),
+                );
+                ui.label(RichText::new("VIT").size(9.5).color(theme::MUTED));
+                ui.add_space(4.0);
                 let mut v = volume;
                 if ui
                     .add_sized(
-                        [96.0, 18.0],
+                        [84.0, 18.0],
                         egui::Slider::new(&mut v, 0.0..=1.2).show_value(false),
                     )
                     .changed()
@@ -1988,6 +2843,7 @@ impl App {
             self.ab_msg = None;
         }
         if apply_ab {
+            self.leave_pad();
             let a = self.ab_a.unwrap_or(window.start);
             let b = self.ab_b.unwrap_or(window.end);
             let w = LoopWindow {
@@ -1999,6 +2855,8 @@ impl App {
                 p.set_looping(true);
             }
             self.looping = true;
+            self.loop_window = w;
+            self.refresh_view(false);
             if let (Some(entry_id), Some(ord)) =
                 (self.tracks_entry.as_ref().map(|e| e.id), self.track_ordinal)
             {
@@ -2013,27 +2871,45 @@ impl App {
             }
         }
         if toggle_loop {
+            self.leave_pad();
             let now = !looping;
             if let Some(p) = self.player.as_mut() {
                 p.set_looping(now);
             }
             self.looping = now;
+            self.refresh_view(false);
             self.status = if now {
                 "Lecture — boucle active".into()
             } else {
                 "Lecture — boucle coupée".into()
             };
         }
-        if let Some(t) = seek.or(jump) {
-            if let Some(p) = self.player.as_mut() {
-                p.seek(t);
-            }
+        if toggle_pad {
+            let open = !self.pad_open;
+            self.toggle_pad_view(open);
         }
         if let Some(v) = vol {
             if let Some(p) = self.player.as_mut() {
                 p.set_volume(v);
             }
             self.volume = v;
+        }
+        if (speed - self.speed).abs() > 0.0005 {
+            self.speed = speed;
+            if let Some(p) = self.player.as_mut() {
+                p.set_speed(speed);
+            }
+            self.status = if (speed - 1.0).abs() < 0.005 {
+                "Vitesse : 1.00x (normale)".into()
+            } else {
+                format!("Vitesse de lecture : {speed:.2}x")
+            };
+        }
+        if let Some(t) = seek.or(jump) {
+            self.leave_pad();
+            if let Some(p) = self.player.as_mut() {
+                p.seek(t);
+            }
         }
     }
 }
@@ -2048,10 +2924,11 @@ impl eframe::App for App {
         {
             self.refilter();
         }
+        self.sync_pad_turns();
         // visualiseur : cible = position absolue de lecture, -1 en pause
         if let Some(meter) = &self.meter {
             let target = match self.player.as_ref() {
-                Some(p) if p.total() > 0.0 && !p.is_paused() => {
+                Some(p) if p.total() > 0.0 && !p.is_paused() && !self.pad_active => {
                     (p.position_abs() * 1000.0).round() as i64
                 }
                 _ => -1,
@@ -2080,10 +2957,15 @@ impl eframe::App for App {
             )
             .show(ui, |ui| self.status_bar(ui));
 
+        let map_h = if self.channel_names.is_empty() {
+            0.0
+        } else {
+            channel_map_height(self.channel_names.len()) + 6.0
+        };
         let player_h = if self.channel_names.is_empty() {
             144.0
         } else {
-            200.0
+            200.0 + map_h
         };
         egui::Panel::bottom("player")
             .exact_size(player_h)
@@ -2128,7 +3010,27 @@ impl eframe::App for App {
                     .fill(theme::BG)
                     .inner_margin(Margin::symmetric(16, 12)),
             )
-            .show(ui, |ui| self.tracks_panel(ui));
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if tab_button(ui, "Pistes", !self.pad_open).clicked() {
+                        self.toggle_pad_view(false);
+                    }
+                    if tab_button(ui, "Pad", self.pad_open)
+                        .on_hover_text("découper la boucle en pads rythmiques (P)")
+                        .clicked()
+                    {
+                        if !self.pad_open {
+                            self.toggle_pad_view(true);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                if self.pad_open {
+                    self.pad_panel(ui);
+                } else {
+                    self.tracks_panel(ui);
+                }
+            });
 
         let want = match self.track_ordinal.and_then(|i| self.tracks.get(i)) {
             Some(t) => format!("RetroPlayer — {}", t.title),
@@ -2149,38 +3051,44 @@ impl eframe::App for App {
 
 // ---------------------------------------------------------------- helpers
 
-/// Fin de l'axe temporel : durée réelle de la piste quand elle est plus courte
-/// que le rendu zxtune (NSF/SPC/GBS), sinon durée du rendu.
-fn axis_end(looping: bool, track_len: Option<f64>, window: LoopWindow, total: f64) -> f64 {
-    if looping && total > 0.0 {
-        track_len
-            .filter(|l| *l > 1.0)
-            .map(|l| l.max(window.end).min(total))
-            .unwrap_or(total)
-    } else {
-        total
+/// Axe temporel affiché. En boucle, la fenêtre de boucle seule : la fin de
+/// boucle tombe au bord droit de la barre et la waveform est celle de la
+/// boucle, pas du rendu complet du fichier (demande user 30/12).
+fn display_axis(looping: bool, window: LoopWindow, total: f64) -> (f64, f64) {
+    let total = total.max(0.0);
+    if looping && total > 0.0 && window.end > window.start + 0.05 {
+        let a = window.start.clamp(0.0, total);
+        let b = window.end.clamp(0.0, total);
+        if b > a + 0.05 {
+            return (a, b);
+        }
     }
+    (0.0, total)
 }
 
-/// Enveloppe de la waveform pour la barre de progression (0..1 par colonne).
-/// Échantillonnée sur `seconds` et normalisée sur le pic global.
-fn waveform_peaks(
+/// Enveloppe de la waveform pour la barre de progression (0..1 par colonne)
+/// sur l'intervalle `[start, end]` en secondes, normalisée sur le pic global.
+fn waveform_range(
     pcm: &[f32],
     channels: u16,
     rate: u32,
-    seconds: f64,
+    start: f64,
+    end: f64,
     buckets: usize,
 ) -> Vec<f32> {
     let ch = channels.max(1) as usize;
-    let frames = (pcm.len() / ch).min((seconds.max(0.0) * rate as f64).round() as usize);
+    let total_frames = pcm.len() / ch;
+    let f0 = ((start.max(0.0) * rate as f64).round() as usize).min(total_frames);
+    let f1 = ((end.max(0.0) * rate as f64).round() as usize).min(total_frames);
+    let frames = f1.saturating_sub(f0);
     if frames == 0 || buckets == 0 {
         return Vec::new();
     }
     let mut peaks = vec![0.0f32; buckets];
     let mut max_peak = 0.0f32;
     for (b, peak) in peaks.iter_mut().enumerate() {
-        let a = b * frames / buckets;
-        let e = (((b + 1) * frames) / buckets).max(a + 1).min(frames);
+        let a = f0 + b * frames / buckets;
+        let e = (f0 + ((b + 1) * frames) / buckets).max(a + 1).min(f1);
         let step = ((e - a) / 384).max(1);
         let mut m = 0.0f32;
         let mut f = a;
@@ -2302,10 +3210,64 @@ fn spawn_worker() -> (Sender<Job>, Sender<Msg>, Receiver<Msg>) {
     (job_tx, keep_tx, msg_rx)
 }
 
+/// Barre de progression dessinée maison (arrondie, sans pourcentage répété),
+/// pour la carte de téléchargement du panneau central.
+struct ProgressBarInline {
+    value: f32,
+    width: f32,
+    height: f32,
+}
+
+impl ProgressBarInline {
+    fn new(value: f32) -> Self {
+        Self {
+            value: value.clamp(0.0, 1.0),
+            width: 300.0,
+            height: 8.0,
+        }
+    }
+    fn width(mut self, w: f32) -> Self {
+        self.width = w;
+        self
+    }
+    fn height(mut self, h: f32) -> Self {
+        self.height = h;
+        self
+    }
+}
+
+impl egui::Widget for ProgressBarInline {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(self.width, self.height), Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::same(5), theme::BG);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0, theme::BORDER),
+            egui::StrokeKind::Inside,
+        );
+        let w = (rect.width() * self.value).max(if self.value > 0.0 { 4.0 } else { 0.0 });
+        if w > 0.0 {
+            painter.rect_filled(
+                Rect::from_min_size(rect.left_top(), Vec2::new(w.min(rect.width()), rect.height())),
+                CornerRadius::same(5),
+                theme::LOOP,
+            );
+        }
+        resp
+    }
+}
+
 fn progress_fn(tx: &Sender<Msg>) -> impl FnMut(f32, &str) + '_ {
     move |p: f32, label: &str| {
         let _ = tx.send(Msg::Progress(p));
-        let _ = tx.send(Msg::Status(format!("{label}… {:.0} %", p * 100.0)));
+        let status = if p >= 0.0 {
+            format!("{label}… {:.0} %", p * 100.0)
+        } else {
+            format!("{label}…")
+        };
+        let _ = tx.send(Msg::Status(status));
     }
 }
 
@@ -2424,13 +3386,13 @@ mod tests {
         let mut pcm = vec![0.0f32; 100];
         pcm[0] = 0.25;
         pcm[50] = 1.0;
-        let wf = waveform_peaks(&pcm, 1, 100, 1.0, 10);
+        let wf = waveform_range(&pcm, 1, 100, 0.0, 1.0, 10);
         assert_eq!(wf.len(), 10);
         assert!((wf[0] - 0.25).abs() < 1e-6, "{:?}", wf[0]);
         assert!((wf[5] - 1.0).abs() < 1e-6, "{:?}", wf[5]);
         assert!(wf.iter().all(|v| (0.0..=1.0).contains(v)));
         // silence total : pas de division par zéro
-        let wf = waveform_peaks(&vec![0.0f32; 100], 1, 100, 1.0, 10);
+        let wf = waveform_range(&vec![0.0f32; 100], 1, 100, 0.0, 1.0, 10);
         assert_eq!(wf.len(), 10);
         assert!(wf.iter().all(|v| *v == 0.0));
     }
@@ -2458,16 +3420,59 @@ mod tests {
         );
     }
 
-    /// L'axe temporel suit la durée réelle de la piste en boucle, sinon le
-    /// rendu complet (NSF/SPC/GBS rendent 3 min pour une piste plus courte).
+    /// Validation réelle du plan d'activité des canaux (hors tests par défaut :
+    /// `RETROPLAYER_TEST_SPC=/chemin/piste.spc cargo test -p retroplayer`).
     #[test]
-    fn axe_temporel_suit_la_piste_une_fois_en_boucle() {
-        let w = LoopWindow { start: 0.0, end: 8.0 };
-        assert_eq!(axis_end(true, Some(10.0), w, 30.0), 10.0);
-        assert_eq!(axis_end(false, Some(10.0), w, 30.0), 30.0);
-        assert_eq!(axis_end(true, None, w, 30.0), 30.0);
-        // la fenêtre de boucle ne dépasse jamais l'axe
-        let longer = LoopWindow { start: 0.0, end: 12.0 };
-        assert_eq!(axis_end(true, Some(10.0), longer, 30.0), 12.0);
+    fn plan_activite_par_canal() {
+        let Ok(path) = std::env::var("RETROPLAYER_TEST_SPC") else {
+            return;
+        };
+        let p = std::path::PathBuf::from(&path);
+        if !p.exists() {
+            return;
+        }
+        let act = ChannelActivity::start(p, 1, 44_100, 8, 0.0, 4.0);
+        for _ in 0..120 {
+            if act.done() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let rows = act.rows();
+        assert!(!rows.is_empty(), "aucune ligne rendue");
+        assert!(
+            rows.iter().any(|r| r.iter().any(|v| *v > 0.05)),
+            "aucun bloc d'activité détecté"
+        );
+    }
+
+    /// En mode boucle, l'axe est la fenêtre de boucle elle-même : la fin de
+    /// boucle tombe au bord droit et la waveform est celle de la boucle, pas
+    /// du rendu complet (vécu FF8/Underground 30/12 : le curseur semblait
+    /// repartir au début et la fin de boucle était au milieu de la barre).
+    /// Hors boucle, l'axe est le rendu complet.
+    #[test]
+    fn axe_temporel_est_la_boucle_en_mode_boucle() {
+        let w = LoopWindow { start: 2.0, end: 10.0 };
+        assert_eq!(display_axis(true, w, 30.0), (2.0, 10.0));
+        assert_eq!(display_axis(false, w, 30.0), (0.0, 30.0));
+        // fenêtre invalide : repli sur le rendu complet
+        let bad = LoopWindow { start: 0.0, end: 0.0 };
+        assert_eq!(display_axis(true, bad, 30.0), (0.0, 30.0));
+        // la fenêtre est bornée au rendu
+        let longer = LoopWindow { start: 0.0, end: 42.0 };
+        assert_eq!(display_axis(true, longer, 30.0), (0.0, 30.0));
+        // la waveform d'une fenêtre ne regarde qu'elle (un pic énorme avant la
+        // boucle ne l'écrase pas et la range hors boucle ne compte pas)
+        let mut pcm = vec![0.0f32; 300];
+        pcm[50] = 10.0;
+        for v in &mut pcm[200..300] {
+            *v = 0.5;
+        }
+        let wf = waveform_range(&pcm, 1, 100, 2.0, 3.0, 10);
+        assert!(
+            wf.iter().all(|v| *v > 0.99),
+            "la waveform n'est pas normalisée sur la boucle : {wf:?}"
+        );
     }
 }

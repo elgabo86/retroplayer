@@ -96,6 +96,25 @@ pub fn console_color(console: &str) -> Color32 {
     PALETTE[(h.finish() as usize) % PALETTE.len()]
 }
 
+/// Couleur vive et distincte par canal (blocs du plan d'activité).
+pub fn channel_color(index: usize) -> Color32 {
+    const PALETTE: [Color32; 12] = [
+        Color32::from_rgb(0x5a, 0xa9, 0xff),
+        Color32::from_rgb(0x5e, 0xe0, 0xa8),
+        Color32::from_rgb(0xff, 0xb8, 0x6b),
+        Color32::from_rgb(0xff, 0x7b, 0x96),
+        Color32::from_rgb(0xc7, 0x92, 0xea),
+        Color32::from_rgb(0x4d, 0xd0, 0xe1),
+        Color32::from_rgb(0xf2, 0xd1, 0x5c),
+        Color32::from_rgb(0x9a, 0xa8, 0xff),
+        Color32::from_rgb(0xff, 0x9f, 0x6e),
+        Color32::from_rgb(0x7e, 0xe7, 0x87),
+        Color32::from_rgb(0xe8, 0x79, 0xf9),
+        Color32::from_rgb(0x67, 0xe8, 0xf9),
+    ];
+    PALETTE[index % PALETTE.len()]
+}
+
 /// Titre de section : petites capitales grises.
 pub fn section_header(ui: &mut egui::Ui, text: &str) {
     ui.label(

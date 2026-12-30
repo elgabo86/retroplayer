@@ -24,15 +24,36 @@ Standalone repository `elgabo86/retroplayer`: the application and
 - modern dark interface: console-coloured archive list, cards, animated
   transport button, loading spinners on track click (extra clicks ignored while
   loading), details/export sidebar and keyboard shortcuts;
-- waveform progress bar over the whole track with the loop region highlighted
-  (handles, A/B markers, playhead halo, hover time bubble, click/drag seeking):
+- waveform progress bar: in loop mode the bar is **the loop window itself**
+  (loop end at the right edge, waveform of the loop, not the full render), with
+  handles, A/B markers, playhead halo, hover time bubble and click/drag seeking;
   the cursor returns to the loop start (not to 0) and shows the loop count;
+- channel activity map (FL Studio playlist-like): one lane per channel with
+  coloured blocks where each channel sounds, time grid, loop window and
+  playhead, analyser running in the background;
+- playback speed control (0.5x–2x logarithmic slider, `1x` reset button,
+  pitch follows speed like a turntable, kept across tracks);
+- rhythmic **Pad slicer** (Fruity Slicer / Serato Sample style): opens in the
+  central panel (`Pad` button or `P`); slices the displayed loop on an equal
+  grid (4/8/16/32/64) or automatically on detected attacks, shows one
+  waveform tile per slice and an estimated BPM; clicking several pads chains
+  them at the next slice seam, sample-accurate and in rhythm (keys
+  1-4/QWER/ASDF/ZXCV for the first 16 pads); leaving the pad restores the base
+  loop (and the natural zxtune stream when applicable);
+- visible download/extraction progress: spinner + progress bar on the archive
+  row, centred progress card with archive title and stage, and status bar bar
+  (bytes downloaded when length is known, indeterminate moving bar otherwise);
+- glyphs replaced by painted shapes where the default egui fonts lacked them
+  (no more empty square left of the title or the loop indicator);
 - **per-channel mute and level meters** for formats exposing zxtune channels
   (SPC 8 DSPs, PSF 24/48 SPUs, GSF, VGM/libvgm, GME, OpenMPT/XMP, SID, ASAP,
   2SF/SDSF/NCSF…): click a channel strip to cut/re-enable it live during
   playback (zxtune `ChannelsMask` applied on the next tick, no stream cut) and
   in exports (the export re-renders with the current mask); a « Démuter tout »
-  button re-enables every muted channel at once;
+  button re-enables every muted channel at once. PS1 PSF channels are the 24
+  hardware SPU voices (`SPU 1`…`SPU 24`), not fixed instruments: the game's
+  driver allocates voices per note, often round-robin, so the instrument
+  assigned to a voice changes over time;
 - A/B loop window stored in the database (2 ms PCM splice) and PCM fallback for
   vgmstream formats;
 - PSF/USF files are rendered without an end fade (`looped=1` in the engine);
@@ -73,6 +94,9 @@ Standalone repository `elgabo86/retroplayer`: the application and
 - click a track → decode (0.1–0.5 s) then play, looping enabled;
 - loop: player button, format window, detected period, or A/B window set with
   the mouse and remembered per track;
+- pad (`P` or the `Pad` button): slice the displayed loop (equal grid or Auto
+  on attacks), click pads in rhythm — they queue and start at the next seam;
+- speed: slider in the transport row, `1x` reset;
 - export: target folder + "exporter la piste" (export track) or "exporter la
   boucle" (export loop) in MP3/FLAC.
 
@@ -111,6 +135,13 @@ database).
   (`LoopSource`) remains for manual A/B and vgmstream.
 - `.m3u` files round to the second: `loopdetect::refine_announced` snaps the
   period to the rendered audio (Kirby NES announces 38 s for 38.318 s).
+- Loop period detection refines on a 5 ms RMS envelope (SPC resampling shifts
+  the phase between passes, sample-level correlation picked an alias), then
+  on a 1 ms envelope, and finds the intro boundary on the fine envelope.
+- Pad slices use `Player`'s PCM loop source: queued slices are consumed at the
+  loop seam inside the audio callback, so clicking several pads ahead chains
+  them in order without gaps; BPM comes from onset autocorrelation
+  (`tempo::estimate`), auto slices from onset peaks (`slice::detect_slices`).
 - `.m3u` files are 0-indexed (GBS): zxtune counts from 1 (`#0` is invalid),
   otherwise each track plays the previous song and the title no longer matches
   the time. The shim accepts `#1` for multitrack formats (GBS) and the simple

@@ -244,8 +244,13 @@ pub fn channel_strip(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
+    let note = if full_name.starts_with("SPU") {
+        "\nvoix matérielle SPU : le jeu y affecte les instruments à la volée"
+    } else {
+        ""
+    };
     resp.on_hover_text(format!(
-        "{full_name}\n{}",
+        "{full_name}{note}\n{}",
         if audible {
             "cliquer pour couper ce canal"
         } else {
@@ -262,6 +267,9 @@ pub struct TimelineView<'a> {
     pub waveform: &'a [f32],
     pub ab_a: Option<f64>,
     pub ab_b: Option<f64>,
+    /// Origine absolue de l'axe (début de la boucle en mode boucle) : le
+    /// curseur au survol affiche le temps réel dans la piste.
+    pub origin: f64,
 }
 
 pub struct TimelineOut {
@@ -409,7 +417,7 @@ pub fn timeline(ui: &mut egui::Ui, v: TimelineView<'_>) -> TimelineOut {
     if hovered && !resp.dragged() {
         if let Some(p) = resp.hover_pos() {
             let frac = ((p.x - inner.left()) / inner.width()).clamp(0.0, 1.0);
-            let t = frac as f64 * v.total;
+            let t = v.origin + frac as f64 * v.total;
             let x = inner.left() + frac * inner.width();
             painter.line_segment(
                 [Pos2::new(x, inner.top()), Pos2::new(x, inner.bottom())],
@@ -456,4 +464,376 @@ pub fn timeline(ui: &mut egui::Ui, v: TimelineView<'_>) -> TimelineOut {
         });
     }
     TimelineOut { seek }
+}
+
+
+/// Hauteur du plan d'activité des canaux (partagée avec la taille du panneau
+/// lecteur pour éviter tout chevauchement).
+pub fn channel_map_height(lanes: usize) -> f32 {
+    let n = lanes.max(1) as f32;
+    let gap = if n <= 12.0 { 1.5 } else { 0.4 };
+    let max_h = 84.0;
+    let lane_h = ((max_h - gap * (n - 1.0)) / n).clamp(0.8, 9.0);
+    (n * lane_h + (n - 1.0) * gap).clamp(18.0, max_h + 2.0)
+}
+
+fn nice_grid_step(total: f64) -> f64 {
+    const STEPS: [f64; 11] = [
+        0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+    ];
+    let target = (total / 12.0).max(0.25);
+    for s in STEPS {
+        if s >= target {
+            return s;
+        }
+    }
+    *STEPS.last().unwrap_or(&600.0)
+}
+
+pub struct ChannelMapView<'a> {
+    /// Une ligne par canal (vide tant que l'analyse de ce canal n'est pas finie).
+    pub rows: &'a [Vec<f32>],
+    pub lanes: usize,
+    pub pos: f64,
+    pub total: f64,
+    pub window: LoopWindow,
+    pub looping: bool,
+    pub mask: u64,
+    pub analyzing: bool,
+}
+
+/// Plan d'activité des canaux façon playlist FL Studio : une piste par canal,
+/// blocs colorés aux endroits où le canal sonne, grille temporelle, fenêtre de
+/// boucle et tête de lecture synchronisées avec la waveform. Clic/glisser = seek.
+pub fn channel_map(ui: &mut egui::Ui, v: ChannelMapView<'_>) -> TimelineOut {
+    let width = ui.available_width().max(120.0);
+    let nlanes = v.lanes.max(1);
+    let gap = if nlanes <= 12 { 1.5 } else { 0.4 };
+    let max_h = 84.0;
+    let lane_h = ((max_h - gap * (nlanes as f32 - 1.0)) / nlanes as f32).clamp(0.8, 9.0);
+    let height = channel_map_height(v.lanes);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+    let hovered = resp.hovered() || resp.dragged();
+    let anim = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("hover"), hovered, 0.12);
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, CornerRadius::same(10), Color32::from_rgb(0x0a, 0x0f, 0x17));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, theme::BORDER.lerp_to_gamma(theme::ACCENT, 0.4 * anim)),
+        egui::StrokeKind::Inside,
+    );
+    let inner = rect.shrink2(Vec2::new(4.0, 3.0));
+    let total = v.total.max(0.001);
+    let x_of = |t: f64| inner.left() + (t / total).clamp(0.0, 1.0) as f32 * inner.width();
+
+    // grille temporelle discrète
+    if v.total > 0.0 {
+        let step = nice_grid_step(v.total);
+        let mut t = step;
+        while t < v.total - step * 0.1 {
+            let x = x_of(t);
+            painter.line_segment(
+                [Pos2::new(x, inner.top()), Pos2::new(x, inner.bottom())],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x25, 0x30, 0x42, 110)),
+            );
+            t += step;
+        }
+    }
+
+    // fenêtre de boucle (fond)
+    let has_loop = v.looping && v.window.end > v.window.start;
+    if has_loop {
+        let x0 = x_of(v.window.start.max(0.0));
+        let x1 = x_of(v.window.end);
+        let lr = Rect::from_min_max(
+            Pos2::new(x0, inner.top()),
+            Pos2::new(x1.max(x0 + 1.0), inner.bottom()),
+        );
+        painter.rect_filled(
+            lr,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(0xff, 0xb8, 0x6b, 14),
+        );
+        let edge = Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xff, 0xb8, 0x6b, 110));
+        painter.line_segment([Pos2::new(x0, lr.top()), Pos2::new(x0, lr.bottom())], edge);
+        painter.line_segment([Pos2::new(x1, lr.top()), Pos2::new(x1, lr.bottom())], edge);
+    }
+
+    // piste survolée (surbrillance)
+    let hover_lane = resp.hover_pos().and_then(|p| {
+        if p.x < inner.left() || p.x > inner.right() || p.y < inner.top() || p.y > inner.bottom()
+        {
+            return None;
+        }
+        let idx = ((p.y - inner.top()) / (lane_h + gap)).floor() as usize;
+        (idx < nlanes).then_some(idx)
+    });
+
+    for lane in 0..nlanes {
+        let y0 = inner.top() + lane as f32 * (lane_h + gap);
+        let lane_rect = Rect::from_min_max(
+            Pos2::new(inner.left(), y0),
+            Pos2::new(inner.right(), y0 + lane_h),
+        );
+        let bg = if hover_lane == Some(lane) {
+            Color32::from_rgb(0x15, 0x1d, 0x2b)
+        } else if lane % 2 == 0 {
+            Color32::from_rgb(0x0e, 0x13, 0x1c)
+        } else {
+            Color32::from_rgb(0x0c, 0x10, 0x18)
+        };
+        painter.rect_filled(lane_rect, CornerRadius::same(2), bg);
+
+        let muted = v.mask & (1u64 << lane) != 0;
+        let base = if muted {
+            Color32::from_rgb(0x4a, 0x55, 0x66)
+        } else {
+            theme::channel_color(lane)
+        };
+        if let Some(row) = v.rows.get(lane) {
+            let n = row.len();
+            if n > 0 {
+                const THRESHOLD: f32 = 0.05;
+                let mut b = 0;
+                while b < n {
+                    if row[b] > THRESHOLD {
+                        let start = b;
+                        let mut peak = row[b];
+                        b += 1;
+                        while b < n && row[b] > THRESHOLD {
+                            if row[b] > peak {
+                                peak = row[b];
+                            }
+                            b += 1;
+                        }
+                        let x0 = inner.left() + start as f32 / n as f32 * inner.width();
+                        let x1 = inner.left() + b as f32 / n as f32 * inner.width();
+                        let block = Rect::from_min_max(
+                            Pos2::new(x0, lane_rect.top() + 0.4),
+                            Pos2::new((x0 + (x1 - x0).max(1.0)).min(lane_rect.right()), lane_rect.bottom() - 0.4),
+                        );
+                        let col = base.gamma_multiply(if muted {
+                            0.85
+                        } else {
+                            0.62 + 0.38 * peak
+                        });
+                        painter.rect_filled(block, CornerRadius::same(1), col);
+                    } else {
+                        b += 1;
+                    }
+                }
+            }
+        } else if v.analyzing {
+            // ligne pas encore analysée : mince tiret animé discret
+            let t = ui.ctx().input(|i| i.time) as f32;
+            let w = 26.0;
+            let x = inner.left() + ((t * 0.22 + lane as f32 * 0.13).fract()) * (inner.width() - w).max(1.0);
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(x, lane_rect.top() + 0.5),
+                    Pos2::new(x + w, lane_rect.bottom() - 0.5),
+                ),
+                CornerRadius::same(1),
+                Color32::from_rgba_unmultiplied(0x5a, 0xa9, 0xff, 28),
+            );
+        }
+    }
+
+    // tête de lecture (alignée avec la waveform au-dessus)
+    if v.total > 0.0 {
+        let x = x_of(v.pos);
+        painter.line_segment(
+            [Pos2::new(x, inner.top()), Pos2::new(x, inner.bottom())],
+            Stroke::new(1.5, theme::TEXT),
+        );
+        painter.line_segment(
+            [Pos2::new(x - 1.0, inner.top()), Pos2::new(x - 1.0, inner.bottom())],
+            Stroke::new(2.0, Color32::from_rgba_unmultiplied(0x5a, 0xa9, 0xff, 55)),
+        );
+    }
+    if hovered && !resp.dragged() {
+        if let Some(p) = resp.hover_pos() {
+            let x = p.x.clamp(inner.left(), inner.right());
+            painter.line_segment(
+                [Pos2::new(x, inner.top()), Pos2::new(x, inner.bottom())],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xe9, 0xee, 0xf7, 70)),
+            );
+        }
+    }
+
+    let mut seek = None;
+    if v.total > 0.0 && (resp.clicked() || resp.dragged()) {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let frac = ((p.x - inner.left()) / inner.width()).clamp(0.0, 1.0);
+            seek = Some(frac as f64 * v.total);
+        }
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(if resp.dragged() {
+            CursorIcon::Grabbing
+        } else {
+            CursorIcon::PointingHand
+        });
+    }
+    TimelineOut { seek }
+}
+
+
+/// Petite marque losange dessinée (remplace le glyphe « ◆ » absent de la police
+/// egui qui s'affichait en carré vide à gauche du titre).
+pub fn brand_mark(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+    let c = rect.center();
+    let r = 5.6;
+    let pts = vec![
+        c + Vec2::new(0.0, -r),
+        c + Vec2::new(r, 0.0),
+        c + Vec2::new(0.0, r),
+        c + Vec2::new(-r, 0.0),
+    ];
+    ui.painter()
+        .add(Shape::convex_polygon(pts, theme::ACCENT, Stroke::NONE));
+}
+
+/// Pastille d'état du lecteur (remplace « ● » / « ○ » qui sortaient en carré
+/// vide dans la police par défaut).
+pub fn indicator_dot(ui: &mut egui::Ui, color: Color32, filled: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+    let c = rect.center();
+    if filled {
+        ui.painter().circle_filled(c, 3.6, color);
+    } else {
+        ui.painter()
+            .circle_stroke(c, 3.2, Stroke::new(1.4, color));
+    }
+}
+
+pub struct PadTile<'a> {
+    pub index: usize,
+    pub key_hint: Option<&'a str>,
+    pub duration: f64,
+    pub color: Color32,
+    pub active: bool,
+    pub progress: Option<f32>,
+    pub queued: Option<usize>,
+    pub peaks: &'a [f32],
+    pub size: Vec2,
+}
+
+/// Tuile de pad rythmique : numéro, raccourci clavier, mini-waveform de la
+/// tranche, halo quand elle sonne, badge d'ordre quand elle est en file.
+pub fn pad_tile(ui: &mut egui::Ui, id: egui::Id, p: PadTile<'_>) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(p.size, Sense::click());
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hover"), resp.hovered(), 0.10);
+    let pulse = if p.active {
+        0.5 + 0.5 * (ui.ctx().input(|i| i.time) * 5.0).sin() as f32
+    } else {
+        0.0
+    };
+    let painter = ui.painter_at(rect);
+    let base = p.color;
+    let fill = if p.active {
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 70)
+    } else {
+        theme::CARD.lerp_to_gamma(
+            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 255),
+            0.10 + 0.14 * hover,
+        )
+    };
+    painter.rect_filled(rect, CornerRadius::same(10), fill);
+    let border = if p.active {
+        Stroke::new(2.0, base.gamma_multiply(0.75 + 0.25 * pulse))
+    } else if p.queued.is_some() {
+        Stroke::new(1.6, theme::LOOP)
+    } else if resp.hovered() {
+        Stroke::new(1.2, base)
+    } else {
+        Stroke::new(1.0, theme::BORDER)
+    };
+    painter.rect_stroke(rect, CornerRadius::same(10), border, egui::StrokeKind::Inside);
+
+    // mini-waveform de la tranche (normalisée), en fond
+    let inner = rect.shrink2(Vec2::new(8.0, 8.0));
+    let mid_y = rect.center().y + 4.0;
+    let max_h = (rect.height() * 0.28).max(6.0);
+    if !p.peaks.is_empty() {
+        let n = p.peaks.len();
+        let step = inner.width() / n as f32;
+        let bw = (step * 0.62).clamp(1.0, 3.0);
+        for (i, amp) in p.peaks.iter().enumerate() {
+            let h = (amp.clamp(0.0, 1.0).powf(0.7) * max_h).max(1.0);
+            let x = inner.left() + (i as f32 + 0.5) * step;
+            let col = if p.active {
+                base.gamma_multiply(0.85)
+            } else {
+                Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 110)
+            };
+            painter.rect_filled(
+                Rect::from_center_size(Pos2::new(x, mid_y), Vec2::new(bw, h * 2.0)),
+                CornerRadius::same(1),
+                col,
+            );
+        }
+    }
+    // progression dans la tranche active
+    if let Some(pr) = p.progress {
+        let w = inner.width() * pr.clamp(0.0, 1.0);
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(inner.left(), inner.bottom() - 2.0),
+                Vec2::new(w, 2.0),
+            ),
+            CornerRadius::same(1),
+            base,
+        );
+    }
+    // numéro
+    painter.text(
+        Pos2::new(rect.left() + 11.0, rect.top() + 11.0),
+        Align2::LEFT_CENTER,
+        format!("{}", p.index + 1),
+        FontId::new(13.0, FontFamily::Monospace),
+        if p.active { theme::TEXT } else { base },
+    );
+    // durée en bas à droite
+    painter.text(
+        Pos2::new(rect.right() - 8.0, rect.bottom() - 9.0),
+        Align2::RIGHT_BOTTOM,
+        format!("{:.2}s", p.duration),
+        FontId::new(9.5, FontFamily::Monospace),
+        theme::MUTED,
+    );
+    if let Some(key) = p.key_hint {
+        painter.text(
+            Pos2::new(rect.right() - 8.0, rect.top() + 11.0),
+            Align2::RIGHT_CENTER,
+            key,
+            FontId::new(9.5, FontFamily::Monospace),
+            theme::MUTED,
+        );
+    }
+    if let Some(order) = p.queued {
+        let badge = Rect::from_center_size(
+            Pos2::new(rect.right() - 17.0, rect.bottom() - 18.0),
+            Vec2::new(22.0, 18.0),
+        );
+        painter.rect_filled(badge, CornerRadius::same(6), theme::LOOP);
+        painter.text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            format!("{order}"),
+            FontId::new(10.5, FontFamily::Monospace),
+            theme::BG,
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
 }

@@ -71,15 +71,18 @@ bougent pas ; les nouveaux vont dans `~/Musique/RetroPlayer/`.
 
 - `crates/core` — bibliothèque : base SQLite (`db`), scraping joshw.info (`joshw`),
   téléchargement/extraction 7z + `.m3u` (`archive`, `m3u`), pont FFI zxtune
-  (`libzxtune`), décodage (`decode`), lecteur (`player`), boucle (`loopdetect`,
-  `psf`, `genh`), export MP3/FLAC + tags (`convert`), divers (`util`, `model`,
-  `vgmstream`).
+  (`libzxtune`), décodage (`decode`), lecteur (`player` : boucle, pads/speed),
+  boucle (`loopdetect`, `psf`, `genh`), tempo (`tempo` : BPM estimé sur les
+  onsets), découpe sur attaques (`slice`), export MP3/FLAC + tags (`convert`),
+  divers (`util`, `model`, `vgmstream`).
 - `crates/gui` — binaire `retroplayer`, egui/eframe **Wayland natif** (`eframe`
   avec la seule fonctionnalité `wayland` : la règle de la maison interdit X11, et
   un client XWayland n'est qu'un `WM_CLASS` pour KWin). Une seule fenêtre :
   `main.rs` (état, panneaux, jobs), `theme.rs` (palette sombre + style),
   `widgets.rs` (waveform/timeline, transport, pastilles, mètres de canaux,
-  égaliseur/spinner), `meter.rs` (visualiseur par canal en tâche de fond).
+  plan d'activité, tuiles de pad, égaliseur/spinner), `meter.rs` (visualiseur
+  par canal en tâche de fond), `activity.rs` (plan d'activité des canaux en
+  tâche de fond : rendu solo de chaque canal sur l'axe affiché).
 - `zxtune-lib/` — sources du shim (`shim.cpp`, `Makefile`) copiées dans l'arbre
   zxtune par `scripts/build-zxtune-lib` ; la lib compilée se pose sur le poste en
   `~/.cache/retroplayer/bin/libretrozxtune.so` (ou via
@@ -112,6 +115,15 @@ bas.
   ignoré pendant qu'elle charge, et le lecteur affiche « Chargement · titre »
   avec une barre indéterminée (demande user 30/12 : ne pas frustrer l'utilisateur
   qui reclique).
+- **Téléchargement/extraction** : double-cliquer une archive non extraite passe
+  par `Job::Open` → `archive::ensure` qui rapporte la progression (octets
+  téléchargés / total si `Content-Length`, sinon indéterminé avec les Mo reçus ;
+  puis extraction 7z fichier par fichier sur le total décompressé). Pendant
+  `opening_id` : spinner + pourcentage + barre sur la ligne du catalogue, carte
+  centrée « Téléchargement du soundtrack » avec titre, étape et barre (ou barre
+  indéterminée animée), et barre de progression dans la barre d'état (18/12
+  vécu : « on ne voit pas que c'est en train et pas de progression »). La carte
+  laisse place à la liste des pistes dès `Msg::Tracks`.
 - Détails (droite) : fiche de l'archive sélectionnée à gauche (pastille console,
   date, tags, fichier/URL, statut cache + suppression), export (format MP3 VBR /
   FLAC, dossier cible, boutons « Exporter la piste » / « Exporter la boucle »,
@@ -124,7 +136,15 @@ bas.
   canaux** : un mètre vertical animé par canal + nom (numéro seul au-delà de 8
   canaux, nom complet en infobulle), clic = couper/réactiver, bouton
   « Démuter tout » à gauche (actif dès qu'un canal est coupé) pour remettre le
-  masque à 0 et réactiver tous les canaux d'un coup.
+  masque à 0 et réactiver tous les canaux d'un coup. Au-dessus, le **plan
+  d'activité** (`widgets::channel_map`, `activity.rs`) montre une ligne par canal
+  avec des blocs colorés là où le canal sonne, grille temporelle, fenêtre de
+  boucle et tête de lecture alignées sur la waveform (clic/glisser = seek ;
+  lignes qui apparaissent au fur et à mesure de l'analyse en tâche de fond).
+  La ligne de transport porte aussi le **contrôle de vitesse** (curseur
+  logarithmique 0,5x–2,0x, bouton `1x` pour revenir à la normale, valeur
+  conservée entre pistes ; `Player::set_speed` délègue à rodio, la hauteur
+  suit comme sur une platine vinyle) et le bouton **Pad**.
 - **Boucle** : **ON par défaut** (demande user, 30/12/2026 ; elle était OFF
   depuis le 19/11). Fenêtre par défaut =
   A/B enregistrée en base → boucle du format (VGM, GENH) → période détectée
@@ -135,7 +155,14 @@ bas.
   `SetPosition`) ; le PCM fini reste pour les A/B, vgmstream et l'export. Le
   mode est global (piste suivante incluse). Une piste se termine **net**, sans
   fondu de sortie (demande user, 20/11) ; la couture d'un A/B PCM a un fondu
-  croisé de 2 ms (voir plus bas).
+  croisé de 2 ms (voir plus bas). **Affichage en boucle** : l'axe temporel est la
+  fenêtre de boucle seule (`display_axis` : `[window.start, window.end]`), la
+  waveform est recalculée sur cette fenêtre (`waveform_range`) et la fin de
+  boucle tombe au bord droit de la barre ; le curseur repart au début de la
+  boucle affichée, pas au milieu d'un rendu complet (vécu 30/12 : FF8 « boucle
+  juste mais visuellement fausse », « elle recommence visuellement au début »).
+  Hors boucle, l'axe reste le rendu complet. Basculer Boucle ou appliquer un A/B
+  relance waveform + plan d'activité + BPM sur le nouvel axe.
 - **A/B** : deux bords réglables à la souris, mémorisés par piste dans `loops`
   (`db.set_loop_window`) ; le bouton « piste entière » efface la ligne pour que
   le morceau complet redevienne accessible. Les marqueurs A/B brouillons sont
@@ -150,6 +177,13 @@ bas.
   de tour.
 - **Canaux** : pour les formats dont zxtune expose `ChannelsNames` (SPC 8 DSP,
   PSF 24/48 SPU, GSF 6, VGM/libvgm, GME, OpenMPT/XMP, SID, ASAP, 2SF/SDSF/NCSF…),
+  **PS1** : PSF expose les 24 voix matérielles SPU (`SPU 1`…`SPU 24`, 48 pour
+  PS2). Ce ne sont pas des instruments fixes : le driver du jeu affecte les voix
+  aux notes à la volée (souvent en tourniquet), donc l'instrument change de
+  voix au fil de la musique — vérifié sur Ape Escape « Time Station » : seules
+  2 voix portent les nappes tenues, les autres reçoivent des percussions/notes
+  courtes en rotation. Le masque `ChannelsMask` zxtune (`spu_set_mute_mask`,
+  bit N = voix N) est bien par voix ; l'infobulle le rappelle pour `SPU*`.
   un clic sur un canal bascule son bit dans `ChannelsMask` (bit à 1 = muet). En
   flux live zxtune (`Player::set_channel_mask` → `zx_player_set_channels_mask`
   → `Parameters::Set<ChannelsMask>` sur le conteneur local du renderer), le
@@ -163,6 +197,29 @@ bas.
   immédiate, relâchement ×0,78. Les renderers sont créés dans le thread (jamais
   de gel de la GUI) ; un décalage > 140 ms (seek, boucle PCM) resynchronise par
   `seek_ms`. Les canaux coupés gardent leur mètre actif en gris.
+- **Pad rythmique (slicer, style Fruity Slicer / Serato Sample)** : onglet
+  **Pistes / Pad** au centre (ou bouton **Pad** du transport, touche `P`) —
+  seule la colonne centrale change, le lecteur reste visible. La boucle affichée
+  est découpée en tuiles colorées avec mini-waveform de chaque tranche :
+  grille régulière **4 / 8 / 16 / 32 / 64** parties (`pad_parts`) ou **Auto**
+  (`slice::detect_slices` : attaques RMS 10 ms, pics au-dessus du seuil espacés
+  de ≥ 120 ms, jusqu'à 31 tranches). BPM estimé en tâche de fond
+  (`tempo::estimate`, affiché `≈ N BPM`) sur l'axe boucle. Un clic (ou touche
+  `1-4 / QWER / ASDF / ZXCV` pour les 16 premières) sur un pad :
+  - hors mode pad, `Player::pad_enter` bascule sur le PCM zxtune à la position
+    courante, garde la tranche en cours jusqu'à son bord puis enchaîne le pad
+    cliqué à la couture (décalage en rythme à l'échantillon près, sans coupure
+    ni latence) ; en pause/arrêt, le pad démarre tout de suite ;
+  - en mode pad, `Player::pad_trigger` pousse la tranche dans une file FIFO
+    (`Shared::pad_queue`, verrou pris seulement à la couture) : plusieurs pads
+    cliqués d'avance s'enchaînent dans l'ordre ; file vide = la dernière tranche
+    se répète. Les pads en attente portent un badge d'ordre, le pad actif un halo
+    et sa progression ; la file affichée est synchronisée sur `loop_turns`
+    (chaque couture = un tour). Changer de découpe ou quitter l'onglet Pad
+    (`Player::pad_leave`) rend la boucle de base et, si elle bouclait
+    naturellement, reprend le flux zxtune à la position courante. En mode pad le
+    visualiseur de niveaux est en veille (il suit le flux live) ; le plan
+    d'activité reste affiché.
 - Export : dossier cible (dossier Musique XDG + `RetroPlayer`), MP3 (VBR
   `-q:a 0` ou CBR 320) ou FLAC via ffmpeg, tagué titre / compositeur / album.
   Deux boutons : **piste** (rendu complet) et **boucle** (fenêtre active
@@ -444,6 +501,11 @@ et le nombre de tours en quelques centaines de ms.
   MUSIC`, puis `XDG_MUSIC_DIR` de `user-dirs.dirs`, puis `$HOME/Musique`. Ne jamais
   coder un nom en dur : sur ce poste c'est `~/Musique`, **sans « s »** (vécu 21/11).
   Sous-dossier `RetroPlayer`.
+- Glyphes décoratifs : les polices egui par défaut n'ont pas `◆` (U+25C6) ni
+  `●`/`○` (U+25CF/25CB) — ils sortaient en **carré vide** à gauche du titre
+  « RetroPlayer » et de « boucle : piste entière » (vécu 30/12). Les dessiner
+  avec le painter (`widgets::brand_mark`, `widgets::indicator_dot`) et éviter
+  les flèches exotiques dans les libellés (`->`, `A-Z`, `x`).
 - egui 0.37 : `weak_text_alpha` vaut 0,6 par défaut, illisible sur les libellés
   11,5 px en thème sombre → passé à 0,86 dans `theme::install` (constaté 19/11,
   à revérifier à la prochaine version). Le thème surcharge les deux palettes
@@ -461,9 +523,15 @@ survol, détection de période dans le rendu, cache audio en RAM, export MP3/FLA
 taggé par ffmpeg (piste entière ou boucle active) avec canaux coupés, muting
 dynamique par canal (SPC/PSF/GSF/VGM…) et visualiseur de niveaux par canal,
 interface sombre redessinée (pastilles console, cartes, animations, spinners
-de chargement), repli `vgmstream-cli`, icône, publication OCI
+de chargement), progression de téléchargement/extraction visible (ligne
+catalogue + carte centrale + barre d'état), axe/waveform de boucle seule,
+plan d'activité des canaux, vitesse de lecture + remise `1x`, pad rythmique
+(découpe régulière ou auto sur attaques, BPM estimé, file synchronisée à la
+couture), repli `vgmstream-cli`, icône, publication OCI
 `ghcr.io/elgabo86/retroplayer`.
 
 À faire : export « intro + N boucles + fondu », lecture des `.psf2`/`.ss2` non
 couverts, message clair dans l'UI quand `libretrozxtune.so` est absente (la
-lecture retombe déjà sur vgmstream/PCM si possible).
+lecture retombe déjà sur vgmstream/PCM si possible), note/instrument par canal
+(pitch du rendu solo possible ; numéro d'instrument non exposé par zxtune sans
+instrumenter l'émulateur).

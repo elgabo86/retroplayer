@@ -88,12 +88,47 @@ pub fn ensure(
     if !base.exists() {
         let archive = dir.join("archive.7z");
         if !archive.exists() {
-            on_progress(0.0, "téléchargement");
-            download(&entry.url(), &archive, |p| on_progress(p * 0.75, "téléchargement"))?;
+            on_progress(0.0, "connexion au serveur");
+            let mut last_pct = -1i32;
+            let mut last_pct_unknown = 0u64;
+            download(&entry.url(), &archive, |got, total| {
+                match total {
+                    Some(t) if t > 0 => {
+                        let frac = (got as f64 / t as f64).clamp(0.0, 1.0);
+                        let pct = (frac * 100.0) as i32;
+                        // un message par pourcent : le statut reste fluide sans
+                        // inonder la GUI (64 Ko par message = des milliers)
+                        if pct != last_pct || got >= t {
+                            last_pct = pct;
+                            on_progress(
+                                (frac * 0.75) as f32,
+                                &format!(
+                                    "téléchargement {:.1} / {:.1} Mo",
+                                    got as f64 / 1e6,
+                                    t as f64 / 1e6
+                                ),
+                            );
+                        }
+                    }
+                    // taille inconnue (chunked) : progression indéterminée,
+                    // mais on montre les Mo reçus pour prouver que ça avance
+                    _ => {
+                        let step = 512 * 1024u64;
+                        if got == 0 || got >= last_pct_unknown + step {
+                            last_pct_unknown = got;
+                            on_progress(
+                                -1.0,
+                                &format!("téléchargement {:.1} Mo", got as f64 / 1e6),
+                            );
+                        }
+                    }
+                }
+            })?;
+            on_progress(0.75, "téléchargement terminé");
         }
         on_progress(0.76, "extraction");
         fs::create_dir_all(&base)?;
-        sevenz_rust2::decompress_file(&archive, &base)
+        extract_with_progress(&archive, &base, on_progress)
             .with_context(|| format!("extraction de {}", archive.display()))?;
         let _ = fs::remove_file(&archive);
     }
@@ -114,7 +149,94 @@ pub fn ensure(
     })
 }
 
-fn download(url: &str, dest: &Path, mut on_progress: impl FnMut(f32)) -> Result<()> {
+/// Extrait l'archive en reportant la progression (octets décompressés sur le
+/// total annoncé par l'en-tête 7z, avec le nom du fichier courant). Le callback
+/// `on_progress` de `ensure` reçoit une fraction 0,76..0,95.
+fn extract_with_progress(
+    archive: &Path,
+    dest: &Path,
+    on_progress: &mut dyn FnMut(f32, &str),
+) -> Result<()> {
+    use std::io::BufWriter;
+    let (total_bytes, total_files) = match sevenz_rust2::Archive::open(archive) {
+        Ok(a) => {
+            let files: Vec<_> = a.files.iter().filter(|e| !e.is_directory).collect();
+            (
+                files.iter().map(|e| e.size).sum::<u64>(),
+                files.len().max(1),
+            )
+        }
+        Err(_) => (0, 1),
+    };
+    let mut done = 0u64;
+    let mut files_done = 0usize;
+    let mut last_emit = std::time::Instant::now()
+        .checked_sub(Duration::from_millis(200))
+        .unwrap_or_else(std::time::Instant::now);
+    let mut last_pct = -1i32;
+    sevenz_rust2::decompress_file_with_extract_fn(archive, dest, |entry, reader, path| {
+        if entry.is_directory() {
+            if !path.exists() {
+                fs::create_dir_all(path)?;
+            }
+            return Ok(true);
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file = File::create(path)?;
+        let mut writer = BufWriter::new(file);
+        let mut buf = vec![0u8; 128 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+            done += n as u64;
+            let now = std::time::Instant::now();
+            let pct = if total_bytes > 0 {
+                (done as f64 / total_bytes as f64 * 100.0).min(100.0) as i32
+            } else {
+                -1
+            };
+            if now.duration_since(last_emit) >= Duration::from_millis(120)
+                || done >= total_bytes
+                || pct != last_pct
+            {
+                last_emit = now;
+                last_pct = pct;
+                let frac = if total_bytes > 0 {
+                    (done as f64 / total_bytes as f64).clamp(0.0, 1.0) as f32
+                } else {
+                    files_done as f32 / total_files as f32
+                };
+                on_progress(
+                    0.76 + frac * 0.19,
+                    &format!(
+                        "extraction {}/{} : {}",
+                        (files_done + 1).min(total_files),
+                        total_files,
+                        entry.name()
+                    ),
+                );
+            }
+        }
+        writer.flush()?;
+        files_done += 1;
+        Ok(true)
+    })?;
+    on_progress(0.95, "analyse des pistes");
+    Ok(())
+}
+
+fn download(
+    url: &str,
+    dest: &Path,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<()> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(60))
@@ -129,6 +251,7 @@ fn download(url: &str, dest: &Path, mut on_progress: impl FnMut(f32)) -> Result<
     let mut file = File::create(&part)?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut got = 0u64;
+    on_progress(0, total);
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
@@ -136,11 +259,7 @@ fn download(url: &str, dest: &Path, mut on_progress: impl FnMut(f32)) -> Result<
         }
         file.write_all(&buf[..n])?;
         got += n as u64;
-        if let Some(t) = total {
-            if t > 0 {
-                on_progress(got as f32 / t as f32);
-            }
-        }
+        on_progress(got, total);
     }
     file.flush()?;
     drop(file);

@@ -12,6 +12,8 @@ pub mod m3u;
 pub mod model;
 pub mod player;
 pub mod psf;
+pub mod slice;
+pub mod tempo;
 pub mod util;
 pub mod vgmstream;
 

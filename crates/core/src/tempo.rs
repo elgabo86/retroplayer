@@ -1,0 +1,151 @@
+//! Estimation du tempo (BPM) à partir du PCM rendu : sert à afficher le BPM
+//! de la boucle et à guider la découpe en parties (pad rythmique).
+
+/// Estime le tempo (BPM) sur l'intervalle `[start, end]` en secondes.
+///
+/// Enveloppe RMS par pas de 10 ms, onset = montée d'énergie en log, puis
+/// autocorrélation des onsets sur une période de 60–200 BPM. Un a priori
+/// log-normal autour de 120 BPM évite les erreurs d'octave (60 vs 120) et un
+/// léger bonus récompense les tempos dont la boucle tombe sur un nombre entier
+/// de temps. Renvoie `None` si le signal est trop court ou sans attaque.
+pub fn estimate(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> Option<f64> {
+    let ch = channels.max(1) as usize;
+    let rate_f = rate as f64;
+    if rate == 0 || ch == 0 {
+        return None;
+    }
+    let frames = pcm.len() / ch;
+    let f0 = ((start.max(0.0) * rate_f).round() as usize).min(frames);
+    let f1 = ((end.max(0.0) * rate_f).round() as usize).min(frames);
+    let duration = (f1.saturating_sub(f0)) as f64 / rate_f;
+    if duration < 2.0 {
+        return None;
+    }
+    let hop = ((rate_f * 0.01).round() as usize).max(1);
+    let mut env = Vec::with_capacity((f1 - f0) / hop);
+    let mut f = f0;
+    while f + hop <= f1 {
+        let mut s = 0.0f64;
+        for i in 0..hop {
+            let base = (f + i) * ch;
+            for c in 0..ch {
+                let v = pcm[base + c] as f64;
+                s += v * v;
+            }
+        }
+        env.push((s / (hop * ch) as f64).sqrt());
+        f += hop;
+    }
+    if env.len() < 50 {
+        return None;
+    }
+    let hop_s = hop as f64 / rate_f;
+    // montée d'énergie (log) : insensible au niveau global, capture les attaques
+    let mut onset = vec![0.0f64; env.len()];
+    let mut prev = (1.0 + env[0] * 20.0).ln();
+    for i in 1..env.len() {
+        let cur = (1.0 + env[i] * 20.0).ln();
+        onset[i] = (cur - prev).max(0.0);
+        prev = cur;
+    }
+    let energy: f64 = onset.iter().map(|v| v * v).sum();
+    if energy / onset.len() as f64 <= 1e-12 {
+        return None;
+    }
+    let norm = energy / onset.len() as f64;
+    let score_at = |bpm: f64| -> f64 {
+        let period = 60.0 / bpm / hop_s;
+        if period < 2.0 {
+            return -1.0;
+        }
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i as f64 + period + 1.0 < onset.len() as f64 {
+            let j = i as f64 + period;
+            let j0 = j.floor() as usize;
+            let frac = j - j0 as f64;
+            let a = onset[i];
+            let b = onset[j0] * (1.0 - frac) + onset[j0 + 1] * frac;
+            sum += a * b;
+            count += 1;
+            i += 1;
+        }
+        if count == 0 {
+            return -1.0;
+        }
+        sum / count as f64 / norm
+    };
+    let weighted = |bpm: f64| -> f64 {
+        let c = score_at(bpm);
+        if c <= 0.0 {
+            return -1.0;
+        }
+        let prior = (-((bpm / 120.0).ln()).powi(2) / (2.0 * 0.45 * 0.45)).exp();
+        let beats = duration / (60.0 / bpm);
+        let frac = (beats - beats.round()).abs();
+        let align = if frac < 0.04 { 1.12 } else { 1.0 };
+        c * (0.65 + 0.35 * prior) * align
+    };
+    let mut best = (f64::NEG_INFINITY, 120.0);
+    let mut bpm = 60.0;
+    while bpm <= 200.0 {
+        let s = weighted(bpm);
+        if s > best.0 {
+            best = (s, bpm);
+        }
+        bpm += 0.25;
+    }
+    if !best.0.is_finite() {
+        return None;
+    }
+    let mut fine = best;
+    let mut b = (best.1 - 0.5).max(50.0);
+    let hi = (best.1 + 0.5).min(220.0);
+    while b <= hi {
+        let s = weighted(b);
+        if s > fine.0 {
+            fine = (s, b);
+        }
+        b += 0.01;
+    }
+    let mut out = fine.1;
+    while out < 70.0 {
+        out *= 2.0;
+    }
+    while out > 180.0 {
+        out /= 2.0;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Train de clics à 120 BPM : le tempo doit être retrouvé à quelques BPM.
+    #[test]
+    fn tempo_sur_clics_a_120() {
+        let rate = 44_100u32;
+        let mut pcm = vec![0.0f32; rate as usize * 4];
+        let step = rate as usize / 2; // 0,5 s
+        for k in 0..8usize {
+            let start = k * step;
+            for i in 0..2000usize {
+                if start + i >= pcm.len() {
+                    break;
+                }
+                let t = i as f32 / rate as f32;
+                pcm[start + i] = (1.0 - i as f32 / 2000.0) * (t * 2.0 * std::f32::consts::PI * 1000.0).sin();
+            }
+        }
+        let bpm = estimate(&pcm, 1, rate, 0.0, 4.0).expect("tempo");
+        assert!((bpm - 120.0).abs() < 2.0, "bpm estimé {bpm}");
+    }
+
+    #[test]
+    fn silence_sans_tempo() {
+        let pcm = vec![0.0f32; 44_100 * 3];
+        assert!(estimate(&pcm, 1, 44_100, 0.0, 3.0).is_none());
+    }
+}

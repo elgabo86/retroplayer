@@ -123,7 +123,23 @@ pub fn detect(pcm: &[f32], channels: u16, rate: u32, total: f64) -> Option<Estim
         }
     }
 
-    // 3) affinage à l'échantillon près du plus court candidat convaincant
+    // 3) affinage de la période sur l'enveloppe fine (5 ms) : un rendu SPC
+    //    n'est pas identique à l'échantillon près d'un tour à l'autre (le
+    //    rééchantillonnage 32 kHz → 44,1 kHz décale la phase) → corréler la
+    //    waveform échouait et retenait un alias (vécu 30/12 « Underground » :
+    //    44,044 s au lieu de 44,239 s, d'où un curseur qui bouclait trop tôt).
+    let fine_hop = ((rate as f64 * 0.005) as usize).max(1);
+    let fine_env: Vec<f64> = pcm
+        .chunks_exact(fine_hop * ch)
+        .map(|blk| {
+            let s: f64 = blk.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+            (s / blk.len() as f64).sqrt()
+        })
+        .collect();
+    if fine_env.len() < 64 {
+        return None;
+    }
+    let fine_hop_s = fine_hop as f64 / rate as f64;
     let dec = ((rate as usize) / 8000).max(1);
     let mono: Vec<f32> = pcm
         .chunks_exact(dec * ch)
@@ -133,10 +149,10 @@ pub fn detect(pcm: &[f32], channels: u16, rate: u32, total: f64) -> Option<Estim
 
     let mut chosen: Option<(f64, f64)> = None; // (période, score)
     for (p, _) in &picked {
-        let Some((refined, score)) = refine(&mono, mrate, *p, total) else {
+        let Some((refined, score)) = refine_env(&fine_env, fine_hop_s, *p) else {
             continue;
         };
-        if score < 0.5 {
+        if score < 0.80 {
             continue;
         }
         // à qualité comparable on garde la période la plus courte : boucler
@@ -146,6 +162,11 @@ pub fn detect(pcm: &[f32], channels: u16, rate: u32, total: f64) -> Option<Estim
         }
     }
     let (mut period, _) = chosen?;
+    // période affinée au millième : l'enveloppe 5 ms quantifie à ±2,5 ms, ce
+    // qui décale la couture d'export et accumule un drift visuel en boucle.
+    if let Some(fine) = refine_period_fine(pcm, ch, rate, period) {
+        period = fine;
+    }
 
     // 4) point de reprise, recalculé avec la période affinée
     let mut start = find_start(&env, hop_s, &mono, mrate, period);
@@ -187,6 +208,14 @@ pub fn detect(pcm: &[f32], channels: u16, rate: u32, total: f64) -> Option<Estim
             period += best_d;
             start = find_start(&env, hop_s, &mono, mrate, period);
         }
+    }
+    // 4b) frontière fine de l'intro sur l'enveloppe 5 ms, APRÈS le recalage de
+    // couture (sinon find_start grossier l'écrase) : la corrélation par fenêtre
+    // de 2 s anticipe la fin de l'intro (vécu « Underground » : 1,75 s au lieu
+    // de ~2,45 s → l'export de boucle reprenait un morceau d'intro).
+    if let Some(refined) = refine_start_env(&fine_env, fine_hop_s, period, start) {
+        let silence = leading_silence(&env, hop_s, &mono, mrate);
+        start = refined.max(silence);
     }
     let passes = ((total - start) / period).round().max(0.0) as u32;
     if period < 4.0 || start + period > total + 0.05 {
@@ -248,70 +277,155 @@ fn sample_corr(x: &[f32], y: &[f32]) -> f64 {
     num / (ex.sqrt() * ey.sqrt())
 }
 
-/// Affine la période sur le signal décimé.
+/// Affine la période sur l'enveloppe RMS fine (5 ms).
 ///
-/// Les fenêtres sont prises dans la seconde moitié du rendu (donc dans un tour
-/// répété, pas dans l'intro) et on garde la meilleure : un rendu PSF n'est pas
-/// identique à l'échantillon près d'un tour à l'autre (état de réverbération),
-/// et moyenner dilue justement le pic qu'on cherche (mesuré : 0,43 partout sur
-/// « Stage Select », détection perdue). Le prix est qu'une coïncidence peut
-/// faire gagner quelques ms — d'où un fondu croisé court à la couture.
-fn refine(mono: &[f32], mrate: f64, period: f64, total: f64) -> Option<(f64, f64)> {
-    let span = total - period;
-    if span < 4.0 {
+/// Balayage grossier (±0,6 s autour du candidat) puis fin au pas d'enveloppe.
+/// Le score d'un décalage est le **maximum** des corrélations par fenêtre de
+/// 6 s : une intro longue (Western Land, 52 s sur 163 s) laisse moins de la
+/// moitié des fenêtres dans la boucle, une moyenne/ médiane les noie. Un
+/// mauvais décalage plafonne autour de 0,5, la vraie période dépasse 0,9.
+fn refine_env(env: &[f64], hop_s: f64, approx: f64) -> Option<(f64, f64)> {
+    let win = ((6.0 / hop_s) as usize).max(16);
+    if env.len() < win + 16 {
         return None;
     }
-    let win = ((1.0 * mrate) as usize).max(64);
-    let span_s = period * mrate;
-    let starts: Vec<usize> = [0.5, 0.65, 0.8, 0.9]
-        .iter()
-        .map(|f| ((span * f) * mrate) as usize)
-        .filter(|i| *i + win + (span_s + 0.3 * mrate) as usize <= mono.len())
-        .collect();
-    if starts.is_empty() {
-        return None;
-    }
-    let score_at = |d: f64| -> f64 {
+    let step = (win / 2).max(1);
+    let lo = (((approx - 0.6).max(0.5)) / hop_s).round().max(1.0) as usize;
+    let hi = ((approx + 0.6) / hop_s).round() as usize;
+    let score_at = |lag: usize| -> f64 {
+        if lag + win > env.len() {
+            return f64::NEG_INFINITY;
+        }
         let mut best = 0.0f64;
-        for &i in &starts {
-            let j = i as f64 + (period + d) * mrate;
-            if j < 0.0 {
-                continue;
-            }
-            let j = j as usize;
-            if i + win > mono.len() || j + win > mono.len() {
-                continue;
-            }
-            let c = sample_corr(&mono[i..i + win], &mono[j..j + win]);
+        let mut i = 0usize;
+        while i + lag + win <= env.len() {
+            let c = corr_slice(&env[i..i + win], &env[i + lag..i + lag + win]);
             if c > best {
                 best = c;
             }
+            i += step;
         }
         best
     };
-    // balayage à 2 ms puis affinage à l'échantillon
-    let mut best = (f64::NEG_INFINITY, 0.0f64);
-    let mut d = -0.30;
-    while d <= 0.30 {
-        let s = score_at(d);
+    let mut best = (f64::NEG_INFINITY, 0usize);
+    let mut lag = lo;
+    while lag <= hi {
+        let s = score_at(lag);
         if s > best.0 {
-            best = (s, d);
+            best = (s, lag);
         }
-        d += 0.002;
+        lag += 2;
     }
     if !best.0.is_finite() {
         return None;
     }
     let center = best.1;
-    let mut d = center - 0.003;
-    while d <= center + 0.003 {
-        let s = score_at(d);
-        if s > best.0 {
-            best = (s, d);
+    let from = center.saturating_sub(2).max(lo);
+    let to = (center + 2).min(hi);
+    let mut fine = (f64::NEG_INFINITY, center);
+    for lag in from..=to {
+        let s = score_at(lag);
+        if s > fine.0 {
+            fine = (s, lag);
         }
-        d += 0.5 / mrate;
     }
-    Some((period + best.1, best.0))
+    if !fine.0.is_finite() {
+        return None;
+    }
+    Some((fine.1 as f64 * hop_s, fine.0))
+}
+
+/// Affinage de la période sur une enveloppe 1 ms (fenêtre 2 s, pas 1 ms).
+fn refine_period_fine(pcm: &[f32], ch: usize, rate: u32, approx: f64) -> Option<f64> {
+    let hop = ((rate as f64 * 0.001) as usize).max(1);
+    let hop_s = hop as f64 / rate as f64;
+    let env: Vec<f64> = pcm
+        .chunks_exact(hop * ch)
+        .map(|blk| {
+            let s: f64 = blk.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+            (s / blk.len() as f64).sqrt()
+        })
+        .collect();
+    let win = ((2.0 / hop_s) as usize).max(16);
+    if env.len() < win + 16 {
+        return None;
+    }
+    let step = (win / 2).max(1);
+    let center = (approx / hop_s).round() as usize;
+    let from = center.saturating_sub(10);
+    let to = center + 10;
+    let mut best = (f64::NEG_INFINITY, center);
+    for lag in from..=to {
+        if lag + win > env.len() {
+            break;
+        }
+        let mut score = 0.0f64;
+        let mut i = 0usize;
+        while i + lag + win <= env.len() {
+            let c = corr_slice(&env[i..i + win], &env[i + lag..i + lag + win]);
+            if c > score {
+                score = c;
+            }
+            i += step;
+        }
+        if score > best.0 {
+            best = (score, lag);
+        }
+    }
+    if best.0.is_finite() && best.0 > 0.3 {
+        Some(best.1 as f64 * hop_s)
+    } else {
+        None
+    }
+}
+
+/// Point de reprise précis : premier instant où l'enveloppe 5 ms reste égale
+/// à celle d'une période plus loin pendant au moins 1 s (écart relatif moyen
+/// sous 20 %). Une fenêtre de corrélation de 2 s anticipe la fin de l'intro,
+/// celle-ci est repérée à ~50 ms près.
+fn refine_start_env(env: &[f64], hop_s: f64, period: f64, rough: f64) -> Option<f64> {
+    let lag = (period / hop_s).round() as usize;
+    let span = (0.1 / hop_s) as usize; // 100 ms
+    if lag + span >= env.len() || env.len() < 64 {
+        return None;
+    }
+    // sommes préfixes pour les moyennes glissantes
+    let mut prefix = vec![0.0f64; env.len() + 1];
+    for (i, v) in env.iter().enumerate() {
+        prefix[i + 1] = prefix[i] + v;
+    }
+    let mean = |a: usize, n: usize| -> f64 { (prefix[a + n] - prefix[a]) / n as f64 };
+    let n = env.len() - lag - span;
+    if n < 8 {
+        return None;
+    }
+    let mut rdiff = vec![0.0f32; n];
+    for i in 0..n {
+        let a = mean(i, span);
+        let b = mean(i + lag, span);
+        rdiff[i] = if a + b < 1e-4 {
+            0.0
+        } else {
+            ((a - b).abs() / (a + b)) as f32
+        };
+    }
+    // premier point dont les 1 s suivantes restent sous le seuil
+    let sustain = ((1.0 / hop_s) as usize).max(4);
+    let threshold = 0.20f32;
+    if sustain >= n {
+        return None;
+    }
+    for i in 0..=n - sustain {
+        if rdiff[i..i + sustain].iter().all(|v| *v <= threshold) {
+            let t = i as f64 * hop_s;
+            // garde-fou : ne pas dériver à plus de 3 s du point grossier
+            if (t - rough).abs() <= 3.0 {
+                return Some(t.max(0.0));
+            }
+            // sinon continuer à chercher une transition proche
+        }
+    }
+    None
 }
 
 /// Point de reprise. Deux cas : un silence d'entrée que zxtune ne rejoue pas,
@@ -335,26 +449,54 @@ fn find_start(env: &[f64], hop_s: f64, mono: &[f32], mrate: f64, period: f64) ->
         curve.push(corr_slice(&env[i..i + win], &env[i + lag..i + lag + win]));
         i += step;
     }
-    // une intro de 8 s au moins, puis 8 s de contenu franchement répété
-    let need = ((8.0 / hop_s) as usize / step).max(1);
-    if curve.len() < 2 * need {
+    // 8 s de contenu franchement répété après une zone qui ne l'est pas.
+    // Le seuil de zone « avant » s'applique à tout le préfixe (pas seulement
+    // aux 8 s précédentes) : une intro courte de 2 s (vécu 30/12 « Underground »
+    // à 2 s) était invisible avec l'ancienne fenêtre fixe de 8 s.
+    let need = ((8.0 / hop_s) as usize / step).max(4);
+    if curve.len() < need * 2 {
+        let need = (curve.len() / 2).max(4);
+        if curve.len() < need * 2 {
+            return silence;
+        }
+        for k in 1..=curve.len().saturating_sub(need) {
+            let after = curve[k..k + need].iter().sum::<f64>() / need as f64;
+            if after < 0.85 {
+                continue;
+            }
+            let before = &curve[..k];
+            let mean = if before.is_empty() {
+                0.0
+            } else {
+                before.iter().sum::<f64>() / before.len() as f64
+            };
+            if mean < 0.60 {
+                let mut kk = k;
+                while kk + 1 < curve.len() && curve[kk] < 0.85 {
+                    kk += 1;
+                }
+                return silence.max(kk as f64 * step as f64 * hop_s);
+            }
+        }
         return silence;
     }
-    for k in need..curve.len().saturating_sub(need) {
+    for k in 1..=curve.len().saturating_sub(need) {
         let after = curve[k..k + need].iter().sum::<f64>() / need as f64;
         if after < 0.85 {
             continue;
         }
-        let before = &curve[k - need..k];
-        let mean = before.iter().sum::<f64>() / need as f64;
+        let before = if k >= need {
+            &curve[k - need..k]
+        } else {
+            &curve[..k]
+        };
+        let mean = before.iter().sum::<f64>() / before.len().max(1) as f64;
         if mean < 0.60 {
-            // la moyenne décale le début : on avance jusqu'au premier point
-            // franchement répété
             let mut kk = k;
             while kk + 1 < curve.len() && curve[kk] < 0.85 {
                 kk += 1;
             }
-            return silence.max((kk * step) as f64 * hop_s);
+            return silence.max(kk as f64 * step as f64 * hop_s);
         }
     }
     silence
