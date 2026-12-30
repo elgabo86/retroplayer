@@ -628,6 +628,7 @@ impl Player {
         self.shared.next_end.store(0, Ordering::Relaxed);
         self.cancel_queued_segment();
         self.shared.jumps.store(0, Ordering::Relaxed);
+        self.shared.turns.store(0, Ordering::Relaxed);
         self.shared
             .loop_start
             .store(to_samples(window.start), Ordering::Relaxed);
