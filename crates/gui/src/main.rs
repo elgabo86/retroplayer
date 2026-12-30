@@ -93,8 +93,8 @@ enum Msg {
     ),
     /// Durée / fenêtre de boucle mesurées pour une piste (entry, ordinal).
     Timing(i64, usize, Option<f64>, Option<(f64, f64)>),
-    /// BPM estimé pour la génération de piste `gen` (0 = aucune estimation).
-    Bpm(u64, Option<f64>),
+    /// BPM estimé (+ phase de la grille) pour la génération de piste `gen`.
+    Bpm(u64, Option<retroplayer_core::tempo::Tempo>),
     Converted(PathBuf),
     Deleted(i64, u64),
     ReloadDb,
@@ -228,6 +228,9 @@ struct App {
     activity: Option<ChannelActivity>,
     activity_axis: (f64, f64),
     bpm: Option<f64>,
+    /// Décalage de la grille rythmique (premier temps) par rapport au début de
+    /// l'intervalle analysé (boucle ou piste), en secondes.
+    bpm_phase: f64,
     track_gen: u64,
 
     /// Vitesse de lecture (1.0 = normale), persistante entre pistes.
@@ -245,7 +248,7 @@ struct App {
     pad_base: LoopWindow,
     pad_slices: Vec<LoopWindow>,
     pad_peaks: Vec<Vec<f32>>,
-    pad_slices_key: (f64, f64, usize, usize),
+    pad_slices_key: (f64, f64, usize, usize, usize),
     pad_pending: Vec<usize>,
     pad_turn_seen: u64,
     /// Mono : prise directe sur la tranche choisie avec aimant sur le temps ;
@@ -355,6 +358,7 @@ impl App {
             activity: None,
             activity_axis: (0.0, 0.0),
             bpm: None,
+            bpm_phase: 0.0,
             track_gen: 0,
             speed: 1.0,
             map_extra: 0.0,
@@ -370,7 +374,7 @@ impl App {
             },
             pad_slices: Vec::new(),
             pad_peaks: Vec::new(),
-            pad_slices_key: (0.0, 0.0, 0, 0),
+            pad_slices_key: (0.0, 0.0, 0, 0, 0),
             pad_pending: Vec::new(),
             pad_turn_seen: 0,
             pad_mono: false,
@@ -597,13 +601,14 @@ impl App {
                     self.channel_names = names;
                     self.channel_mask = 0;
                     self.bpm = None;
+                    self.bpm_phase = 0.0;
                     self.bpm_scale = 1.0;
                     self.track_gen = self.track_gen.wrapping_add(1);
                     self.activity = None;
                     self.activity_axis = (0.0, 0.0);
                     self.pad_active = false;
                     self.pad_pending.clear();
-                    self.pad_slices_key = (0.0, 0.0, 0, 0);
+                    self.pad_slices_key = (0.0, 0.0, 0, 0, 0);
                     self.pad_slices.clear();
                     self.pad_peaks.clear();
                     self.pad_auto = false;
@@ -656,9 +661,18 @@ impl App {
                     self.refresh_cached();
                     self.pending_delete = None;
                 }
-                Msg::Bpm(gen, bpm) => {
+                Msg::Bpm(gen, info) => {
                     if gen == self.track_gen {
-                        self.bpm = bpm;
+                        match info {
+                            Some(t) => {
+                                self.bpm = Some(t.bpm);
+                                self.bpm_phase = t.phase;
+                            }
+                            None => {
+                                self.bpm = None;
+                                self.bpm_phase = 0.0;
+                            }
+                        }
                     }
                 }
                 Msg::Converted(p) => {
@@ -855,6 +869,7 @@ impl App {
             None
         };
         self.bpm = None;
+        self.bpm_phase = 0.0;
         // le BPM se mesure sur la boucle elle-même (pas l'avant-boucle)
         let (ba, bb) = if self.looping
             && self.loop_window.end > self.loop_window.start + 1.0
@@ -873,8 +888,8 @@ impl App {
             let ch = self.pcm_channels;
             let rate = self.pcm_rate;
             std::thread::spawn(move || {
-                let bpm = retroplayer_core::tempo::estimate(&pcm2, ch, rate, ba, bb);
-                let _ = tx.send(Msg::Bpm(gen, bpm));
+                let info = retroplayer_core::tempo::estimate_info(&pcm2, ch, rate, ba, bb);
+                let _ = tx.send(Msg::Bpm(gen, info));
             });
         }
     }
@@ -917,11 +932,17 @@ impl App {
         } else {
             (eff_bpm.unwrap_or(0.0) * 100.0).round().max(0.0) as usize
         };
+        let phase_key = if use_auto || self.bpm.is_none() {
+            0
+        } else {
+            (self.bpm_phase.max(0.0) * 10_000.0).round() as usize
+        };
         let key = (
             base.start,
             base.end,
             if use_auto { 0 } else { parts },
             bpm_key,
+            phase_key,
         );
         if key == self.pad_slices_key && !self.pad_slices.is_empty() {
             return;
@@ -976,11 +997,24 @@ impl App {
                 } else {
                     base.start
                 };
-                let offset = (origin - base.start).rem_euclid(step);
+                // décalage mesuré des attaques (phase du tempo) : la grille
+                // tombe sur les temps au lieu de couper ~40 ms avant l'attaque
+                let phase = if self.bpm.is_some() {
+                    self.bpm_phase.rem_euclid(beat)
+                } else {
+                    0.0
+                };
+                let offset = (origin + phase - base.start).rem_euclid(step);
                 let mut v = Vec::new();
                 let mut t = base.start;
                 if offset > 0.001 {
-                    let e = (base.start + offset).min(base.end);
+                    let e = if offset < beat {
+                        // simple phase avant le premier temps : absorbée dans
+                        // la première tranche, pas de micro-pad d'intro
+                        (base.start + offset + step).min(base.end)
+                    } else {
+                        (base.start + offset).min(base.end)
+                    };
                     if e > t + 0.001 {
                         v.push(LoopWindow { start: t, end: e });
                     }
@@ -1088,7 +1122,7 @@ impl App {
         self.pad_auto = true;
         self.pad_auto_slices = slices;
         self.pad_auto_base = (a, b);
-        self.pad_slices_key = (0.0, 0.0, 0, 0);
+        self.pad_slices_key = (0.0, 0.0, 0, 0, 0);
         self.ensure_pad_slices();
         self.status = format!("Découpe auto : {n} tranches sur les attaques");
     }
@@ -2725,7 +2759,7 @@ impl App {
             if w != self.pad_whole {
                 self.leave_pad();
                 self.pad_whole = w;
-                self.pad_slices_key = (0.0, 0.0, 0, 0);
+                self.pad_slices_key = (0.0, 0.0, 0, 0, 0);
                 if self.pad_auto {
                     self.auto_slice_pad();
                 } else {
@@ -2745,7 +2779,7 @@ impl App {
                 self.leave_pad();
                 self.pad_auto = false;
                 self.pad_parts = n;
-                self.pad_slices_key = (0.0, 0.0, 0, 0);
+                self.pad_slices_key = (0.0, 0.0, 0, 0, 0);
                 self.ensure_pad_slices();
                 self.status = format!("Découpe : ~{n} tranches calées sur les temps");
             }
@@ -2754,7 +2788,7 @@ impl App {
             if let Some(raw) = self.bpm {
                 self.bpm_scale = (eff / raw).clamp(0.1, 8.0);
                 self.leave_pad();
-                self.pad_slices_key = (0.0, 0.0, 0, 0);
+                self.pad_slices_key = (0.0, 0.0, 0, 0, 0);
                 self.ensure_pad_slices();
                 self.status = format!("BPM corrigé : {eff:.1}");
             }
@@ -2762,7 +2796,7 @@ impl App {
         if let Some(sc) = scale_new {
             self.bpm_scale = sc.clamp(0.1, 8.0);
             self.leave_pad();
-            self.pad_slices_key = (0.0, 0.0, 0, 0);
+            self.pad_slices_key = (0.0, 0.0, 0, 0, 0);
             self.ensure_pad_slices();
             self.status = format!(
                 "BPM : {:.1} (facteur {:.2})",

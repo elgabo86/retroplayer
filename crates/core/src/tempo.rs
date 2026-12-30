@@ -1,16 +1,64 @@
 //! Estimation du tempo (BPM) à partir du PCM rendu : sert à afficher le BPM
 //! de la boucle et à guider la découpe en parties (pad rythmique).
 
+use std::f64::consts::PI;
+
+/// Nombre d'harmoniques du peigne cohérent et points de phase.
+const HARMONICS: usize = 8;
+const WEIGHTS: [f64; HARMONICS] = [
+    1.0,
+    1.0 / 2.0,
+    1.0 / 3.0,
+    1.0 / 4.0,
+    1.0 / 5.0,
+    1.0 / 6.0,
+    1.0 / 7.0,
+    1.0 / 8.0,
+];
+const PHASES: usize = 128;
+
 /// Estime le tempo (BPM) sur l'intervalle `[start, end]` en secondes.
 ///
-/// Enveloppe RMS par pas de 5 ms (10 ms lissait les attaques des breakbeats
-/// rapides et faisait gagner l'alias 2/3, ex. Ape Escape « Fossil Field » :
-/// 109,5 au lieu de 163,6 BPM), onset = montée d'énergie en log, puis
-/// autocorrélation des onsets centrés sur une période de 60–220 BPM. Un a
-/// priori log-normal autour de 140 BPM départage les octaves (60/120/240) et
-/// un léger bonus récompense les tempos dont la boucle tombe sur un nombre
-/// entier de temps. Renvoie `None` si le signal est trop court ou sans attaque.
+/// Deux étapes :
+/// 1. **Ancre par autocorrélation** de l'enveloppe RMS (pas de 5 ms, onset =
+///    montée d'énergie en log centré), balayage 60–220 BPM puis repli
+///    conventionnel 60–180. L'autocorrélation donne l'ordre de grandeur et
+///    l'octave (vécu Yoshi « Underground » : 97,66 et non 194, ou DKR
+///    « Walrus Cove » : 97,98).
+/// 2. **Affinage cohérent en phase** dans une fenêtre ±8 % autour de l'ancre :
+///    pour un tempo candidat, on somme le spectre complexe des onsets à
+///    `1, 2, …, 8` fois la fréquence du temps (poids `1/k`) en maximisant sur
+///    la phase du temps. Un vrai tempo garde les pics d'attaque alignés sur
+///    toute la boucle ; l'autocorrélation d'enveloppe, elle, était biaisée par
+///    la forme des pics (vécu Ape Escape « Fossil Field » : 163,57 au lieu de
+///    165,00 BPM, coupes qui dérivaient d'une mesure sur la boucle ; « T-Rex's
+///    Lair » : 126,34 au lieu de 118,75). La fenêtre locale évite de sauter
+///    sur un alias polyrythmique (3/2 ou 2/3) qu'un balayage global ferait
+///    gagner à tort (DKR « Player Select (Taj) » : 136,5 au lieu de 90,98).
+///
+/// Le spectre est obtenu par FFT (zero-padding ×4) pour trouver les candidats,
+/// puis chaque candidat est raffiné par DFT exacte et vérifié par **peigne
+/// temporel** (moyenne de l'onset lissé sur la grille des temps moins la
+/// moyenne globale, phase balayée) : c'est ce peigne qui tranche entre deux
+/// tempos cohérents sur la boucle mais dont un seul tombe sur les attaques
+/// (Ape Escape « Thick Jungle », Fossil Canyon 61,96 vs 62,61 BPM). Calage
+/// sur un nombre entier de mesures 4/4 seulement si la boucle en est à moins
+/// de 0,03 mesure et que le score cohérent ne s'effondre pas. Renvoie `None`
+/// si le signal est trop court ou sans attaque.
 pub fn estimate(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> Option<f64> {
+    estimate_info(pcm, channels, rate, start, end).map(|t| t.bpm)
+}
+
+/// Tempo estimé et décalage de la première attaque du temps par rapport au
+/// début de l'intervalle analysé (secondes, dans `[0, beat)`), pour caler la
+/// grille de découpe des pads sur les attaques.
+#[derive(Clone, Copy, Debug)]
+pub struct Tempo {
+    pub bpm: f64,
+    pub phase: f64,
+}
+
+pub fn estimate_info(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> Option<Tempo> {
     let ch = channels.max(1) as usize;
     let rate_f = rate as f64;
     if rate == 0 || ch == 0 {
@@ -52,6 +100,7 @@ pub fn estimate(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> 
         onset_sum += onset[i];
         prev = cur;
     }
+    let raw_onset = onset.clone();
     // centrer l'onset : sans ça, sa moyenne positive domine l'autocorrélation
     // et un tempo lent (moitié) gagne à tort (vécu Yoshi « Underground » :
     // 97 BPM au lieu de 194, et découpage à contretemps)
@@ -64,6 +113,8 @@ pub fn estimate(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> 
         return None;
     }
     let norm = energy / onset.len() as f64;
+
+    // ---- 1. ancre par autocorrélation (ordre de grandeur + octave) --------
     let score_at = |bpm: f64| -> f64 {
         let period = 60.0 / bpm / hop_s;
         if period < 2.0 {
@@ -98,200 +149,358 @@ pub fn estimate(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> 
         let align = if frac < 0.04 { 1.12 } else { 1.0 };
         c * (0.65 + 0.35 * prior) * align
     };
-    let mut best = (f64::NEG_INFINITY, 120.0);
+    let mut anchor = (f64::NEG_INFINITY, 120.0);
     let mut bpm = 60.0;
     while bpm <= 220.0 {
         let s = weighted(bpm);
-        if s > best.0 {
-            best = (s, bpm);
+        if s > anchor.0 {
+            anchor = (s, bpm);
         }
         bpm += 0.25;
     }
-    if !best.0.is_finite() {
+    if !anchor.0.is_finite() {
         return None;
     }
-    let mut fine = best;
-    let mut b = (best.1 - 0.5).max(50.0);
-    let hi = (best.1 + 0.5).min(230.0);
+    let mut b = (anchor.1 - 0.5).max(50.0);
+    let hi = (anchor.1 + 0.5).min(230.0);
+    let mut anchor_bpm = anchor.1;
+    let mut anchor_score = anchor.0;
     while b <= hi {
         let s = weighted(b);
-        if s > fine.0 {
-            fine = (s, b);
+        if s > anchor_score {
+            anchor_score = s;
+            anchor_bpm = b;
         }
         b += 0.01;
     }
-    let mut out = fine.1;
+    while anchor_bpm < 60.0 {
+        anchor_bpm *= 2.0;
+    }
+    while anchor_bpm > 180.0 {
+        anchor_bpm /= 2.0;
+    }
+
+    // ---- 2. affinage cohérent en phase autour de l'ancre -------------------
+    // tables de phase pour le maximum sur la phase du temps
+    let mut cos_tab = [0.0f64; PHASES];
+    let mut sin_tab = [0.0f64; PHASES];
+    for p in 0..PHASES {
+        let a = 2.0 * PI * p as f64 / PHASES as f64;
+        cos_tab[p] = a.cos();
+        sin_tab[p] = a.sin();
+    }
+    // spectre FFT de l'onset (zero-padding ×4) pour trouver les candidats
+    let n = onset.len();
+    let nfft = n.saturating_mul(4).next_power_of_two().max(8192);
+    let mut spec = vec![Complex::default(); nfft];
+    for (i, &v) in onset.iter().enumerate() {
+        spec[i].re = v;
+    }
+    fft(&mut spec);
+    let spec_at = |f_hz: f64| -> (f64, f64) {
+        if f_hz < 0.0 || f_hz >= 0.5 / hop_s {
+            return (0.0, 0.0);
+        }
+        let pos = f_hz * nfft as f64 * hop_s;
+        let i0 = pos.floor() as usize;
+        let frac = pos - i0 as f64;
+        let a = spec[i0.min(nfft - 1)];
+        let b = spec[(i0 + 1).min(nfft - 1)];
+        (
+            a.re * (1.0 - frac) + b.re * frac,
+            a.im * (1.0 - frac) + b.im * frac,
+        )
+    };
+    let coherent_from = |zs: &[(f64, f64); HARMONICS]| -> f64 {
+        let mut best = f64::NEG_INFINITY;
+        for p in 0..PHASES {
+            let mut sum = 0.0;
+            for k in 0..HARMONICS {
+                let idx = ((k + 1) * p) % PHASES;
+                // Re(Z_k * e^{i(k+1)φ})
+                sum += zs[k].0 * cos_tab[idx] - zs[k].1 * sin_tab[idx];
+            }
+            if sum > best {
+                best = sum;
+            }
+        }
+        best
+    };
+    let spec_score = |bpm: f64| -> f64 {
+        let f_beat = bpm / 60.0;
+        let mut zs = [(0.0, 0.0); HARMONICS];
+        for k in 0..HARMONICS {
+            let (re, im) = spec_at(f_beat * (k + 1) as f64);
+            zs[k] = (re * WEIGHTS[k], im * WEIGHTS[k]);
+        }
+        coherent_from(&zs)
+    };
+    let prior_factor = |bpm: f64| -> f64 {
+        let prior = (-((bpm / 140.0).ln()).powi(2) / (2.0 * 0.45 * 0.45)).exp();
+        0.65 + 0.35 * prior
+    };
+    // fenêtre locale ±8 % autour de l'ancre : assez large pour corriger un
+    // biais d'enveloppe ou une ancre à quelques % (Fossil Field 164→165,
+    // T-Rex 126,3→118,75), trop étroite pour un alias 3/2 ou 2/3
+    let win_lo = (anchor_bpm * 0.92).max(60.0);
+    let win_hi = (anchor_bpm * 1.08).min(180.0);
+    let step = 0.02;
+    let mut peaks: Vec<(f64, f64)> = Vec::new();
+    let mut prev2 = f64::NEG_INFINITY;
+    let mut prev_s = f64::NEG_INFINITY;
+    let mut best_scan = (f64::NEG_INFINITY, anchor_bpm);
+    let mut x = win_lo;
+    while x <= win_hi {
+        let s = spec_score(x) * prior_factor(x);
+        if s > best_scan.0 {
+            best_scan = (s, x);
+        }
+        if prev_s > prev2 && prev_s >= s && prev_s > 0.0 {
+            peaks.push((prev_s, x - step));
+        }
+        prev2 = prev_s;
+        prev_s = s;
+        x += step;
+    }
+    if prev_s > prev2 && prev_s > 0.0 {
+        peaks.push((prev_s, win_hi));
+    }
+    peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut candidates: Vec<f64> = Vec::new();
+    fn push_cand(candidates: &mut Vec<f64>, c: f64) {
+        if c >= 55.0
+            && c <= 185.0
+            && candidates.iter().all(|v: &f64| (v - c).abs() > 0.2)
+        {
+            candidates.push(c);
+        }
+    }
+    for (_, bp) in peaks {
+        push_cand(&mut candidates, bp);
+        if candidates.len() >= 6 {
+            break;
+        }
+    }
+    if candidates.is_empty() {
+        push_cand(&mut candidates, best_scan.1);
+    }
+    // la boucle est souvent un nombre entier de mesures : ajoute les tempos
+    // correspondant aux nombres de mesures voisins de l'ancre (Fossil Canyon
+    // 62,6 → 19 mesures = 61,955 BPM, Fossil Field → 116 mesures = 165,00)
+    let bars_anchor = duration * anchor_bpm / 240.0;
+    for delta in -1..=1 {
+        let k = bars_anchor.round() as i64 + delta;
+        if k >= 1 {
+            let bp = k as f64 * 240.0 / duration;
+            if bp >= win_lo * 0.98 && bp <= win_hi * 1.02 {
+                push_cand(&mut candidates, bp);
+            }
+        }
+    }
+
+    // raffinement exact des candidats : somme cohérente des 8 harmoniques
+    let exact_score = |bpm: f64| -> f64 {
+        let f_beat = bpm / 60.0;
+        let mut zs = [(0.0, 0.0); HARMONICS];
+        for k in 0..HARMONICS {
+            let fk = f_beat * (k + 1) as f64;
+            let w = -2.0 * PI * fk * hop_s;
+            let cw = w.cos();
+            let sw = w.sin();
+            let mut c = 1.0f64;
+            let mut s = 0.0f64;
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for &v in &onset {
+                re += v * c;
+                im += v * s;
+                let nc = c * cw - s * sw;
+                let ns = s * cw + c * sw;
+                c = nc;
+                s = ns;
+            }
+            zs[k] = (re * WEIGHTS[k], im * WEIGHTS[k]);
+        }
+        coherent_from(&zs)
+    };
+    let exact_weighted = |bpm: f64| -> f64 { exact_score(bpm) * prior_factor(bpm) };
+
+    // peigne temporel : onset brut lissé par un noyau triangulaire ±25 ms
+    // (tolère la gigue des attaques), moyenne sur les points de la grille
+    // moins la moyenne globale, maximum sur la phase du temps
+    let env_dur = onset.len() as f64 * hop_s;
+    let k_smooth = ((0.025 / hop_s).round() as isize).max(1);
+    let k_weight = (k_smooth + 1).pow(2) as f64;
+    let mut smooth = vec![0.0f64; raw_onset.len()];
+    for i in 0..raw_onset.len() {
+        let mut acc = 0.0;
+        for d in -k_smooth..=k_smooth {
+            let j = i as isize + d;
+            if j >= 0 && (j as usize) < raw_onset.len() {
+                acc += raw_onset[j as usize] * (k_smooth + 1 - d.abs()) as f64;
+            }
+        }
+        smooth[i] = acc / k_weight;
+    }
+    let sample_smooth = |t: f64| -> f64 {
+        if t < 0.0 {
+            return 0.0;
+        }
+        let pos = t / hop_s;
+        let i = pos.floor() as usize;
+        if i >= smooth.len() {
+            return 0.0;
+        }
+        let frac = pos - i as f64;
+        let b = smooth.get(i + 1).copied().unwrap_or(0.0);
+        smooth[i] * (1.0 - frac) + b * frac
+    };
+    let comb_for = |bpm: f64| -> (f64, f64) {
+        let beat = 60.0 / bpm;
+        if beat <= 0.0 {
+            return (f64::NEG_INFINITY, 0.0);
+        }
+        let nphi = 96usize;
+        let mut best = (f64::NEG_INFINITY, 0.0);
+        for p in 0..nphi {
+            let phase = beat * p as f64 / nphi as f64;
+            let mut sum = 0.0;
+            let mut count = 0usize;
+            let mut t = phase;
+            while t < env_dur {
+                sum += sample_smooth(t);
+                count += 1;
+                t += beat;
+            }
+            if count >= 2 {
+                let avg = sum / count as f64 - onset_mean;
+                if avg > best.0 {
+                    best = (avg, phase);
+                }
+            }
+        }
+        best
+    };
+
+    let mut best: Option<(f64, f64, f64)> = None; // (score combiné, bpm, phase)
+    for bp in candidates {
+        let mut local = (f64::NEG_INFINITY, bp);
+        let lo = (bp - 0.2).max(55.0);
+        let hi = (bp + 0.2).min(180.0);
+        let mut x = lo;
+        while x <= hi {
+            let s = exact_weighted(x);
+            if s > local.0 {
+                local = (s, x);
+            }
+            x += 0.02;
+        }
+        let center = local.1;
+        let lo = (center - 0.02).max(55.0);
+        let hi = (center + 0.02).min(180.0);
+        let mut x = lo;
+        while x <= hi {
+            let s = exact_weighted(x);
+            if s > local.0 {
+                local = (s, x);
+            }
+            x += 0.002;
+        }
+        if !local.0.is_finite() {
+            continue;
+        }
+        let (comb, phase) = comb_for(local.1);
+        // le peigne temporel prime pour tomber sur les attaques, le score
+        // cohérent départage les grilles qui attrapent autant de pics mais
+        // dont une n'est pas le pouls (T-Rex 118,75 vs 126,65)
+        let comb_w = if comb > 0.0 { comb } else { 1e-6 };
+        let combined = local.0 * comb_w;
+        if best.map_or(true, |b| combined > b.0) {
+            best = Some((combined, local.1, phase));
+        }
+    }
+    let (_, mut out, _) = best?;
     while out < 60.0 {
         out *= 2.0;
     }
-    // convention 60–180 BPM : un pouls d'eighth-note à 194 est un tempo de
-    // 97 BPM (Yoshi SNES « Underground » : boucle de 18 mesures 4/4 à 97,66)
     while out > 180.0 {
         out /= 2.0;
     }
-    // cale le tempo sur un nombre entier de mesures 4/4 de la boucle : la
-    // valeur brute 96,955 dérivait de 97,657 (intersection du pouls et de la
-    // longueur de boucle), ce qui décalait les coupes sur la durée du morceau
+    // cale le tempo sur un nombre entier de mesures 4/4 de la boucle, mais
+    // seulement si la boucle tombe vraiment sur une mesure entière (tolérance
+    // 0,03 mesure ; l'ancienne tolérance de 2 % des mesures tordait Fossil
+    // Field de 164,0 à 163,57 BPM pour 115 mesures au lieu de 116) et si le
+    // score cohérent ne se dégrade pas
     let bars = duration * out / 240.0;
     if bars >= 0.5 {
         let k = bars.round();
-        if k >= 1.0 && (bars - k).abs() <= (bars * 0.02).max(0.04) {
+        if k >= 1.0 && (bars - k).abs() <= 0.03 {
             let snapped = k * 240.0 / duration;
-            // ne caler sur les mesures que si le tempo recalé corrèle encore
-            // avec les attaques : sinon on tord un vrai tempo pour faire un
-            // compte de mesures rond (vécu DKR N64 « Walrus Cove » : 98,15
-            // corrigé en 99,70, score d'autocorrélation 0,54 → -0,02 et
-            // découpage qui dérivait d'une seconde sur la boucle)
-            let s_raw = score_at(out);
-            let s_snap = score_at(snapped);
-            if (55.0..=185.0).contains(&snapped) && s_snap >= s_raw * 0.85 {
-                out = snapped;
+            if (55.0..=185.0).contains(&snapped) {
+                let s_raw = exact_score(out);
+                let s_snap = exact_score(snapped);
+                if s_snap >= s_raw * 0.97 {
+                    out = snapped;
+                }
             }
         }
     }
-    // affinage local sur une enveloppe fine (2 ms / 6 ms glissante) et somme
-    // harmonique des autocorrélations (1, 2, 4, 8 temps) : l'enveloppe 5 ms
-    // quantifiée et l'alias d'une subdivision faisaient dériver le tempo
-    // (vécu 30/12, DKR « Player Select (Taj) » : 90,705 au lieu de 90,98 BPM,
-    // les coupes glissaient progressivement d'un quart de temps sur 42 s).
-    // On ne remplace le tempo que si le gain de score est net (≥ 15 %) pour
-    // ne pas toucher aux valeurs déjà justes (Underground, Fossil Field…).
-    if duration >= 8.0 {
-        if let Some((best_bpm, best_score, current_score)) =
-            harmonic_refine(pcm, channels, rate, start, end, out)
-        {
-            if best_score >= current_score * 1.15 && (best_bpm - out).abs() > 0.02 {
-                out = best_bpm;
-            }
-        }
-    }
-    Some(out)
+    let (_, phase) = comb_for(out);
+    Some(Tempo { bpm: out, phase })
 }
 
-/// Affinage local du tempo autour de `around` (BPM) : enveloppe RMS glissante
-/// 6 ms au pas de 2 ms, onsets centrés, score = autocorrélation au temps + ½
-/// à 2 temps + ¼ à 4 temps + ⅛ à 8 temps (somme harmonique). Renvoie
-/// `(bpm, score_au_bpm, score_autour)`.
-fn harmonic_refine(
-    pcm: &[f32],
-    channels: u16,
-    rate: u32,
-    start: f64,
-    end: f64,
-    around: f64,
-) -> Option<(f64, f64, f64)> {
-    let ch = channels.max(1) as usize;
-    let rate_f = rate as f64;
-    if rate == 0 || ch == 0 {
-        return None;
-    }
-    let frames = pcm.len() / ch;
-    let f0 = ((start.max(0.0) * rate_f).round() as usize).min(frames);
-    let f1 = ((end.max(0.0) * rate_f).round() as usize).min(frames);
-    if f1 <= f0 {
-        return None;
-    }
-    let hop = ((rate_f * 0.002).round() as usize).max(1);
-    let win = ((rate_f * 0.006).round() as usize).max(hop);
-    // enveloppe glissante sans allouer tout le PCM en f64
-    let mut env = Vec::with_capacity((f1 - f0) / hop + 1);
-    let mut f = f0;
-    while f + win <= f1 {
-        let mut s = 0.0f64;
-        for i in 0..win {
-            let base = (f + i) * ch;
-            for c in 0..ch {
-                let v = pcm[base + c] as f64;
-                s += v * v;
-            }
+#[derive(Clone, Copy, Default)]
+struct Complex {
+    re: f64,
+    im: f64,
+}
+
+/// FFT radix-2 en place (signe `e^{-i...}`, comme la DFT de `estimate`).
+fn fft(buf: &mut [Complex]) {
+    let n = buf.len();
+    debug_assert!(n.is_power_of_two());
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
         }
-        env.push((s / (win * ch) as f64).sqrt());
-        f += hop;
-    }
-    if env.len() < 50 {
-        return None;
-    }
-    let hop_s = hop as f64 / rate_f;
-    let mut onset = vec![0.0f64; env.len()];
-    let mut prev = (1.0 + env[0] * 20.0).ln();
-    let mut sum = 0.0;
-    for i in 1..env.len() {
-        let cur = (1.0 + env[i] * 20.0).ln();
-        onset[i] = (cur - prev).max(0.0);
-        sum += onset[i];
-        prev = cur;
-    }
-    let mean = sum / onset.len() as f64;
-    for v in &mut onset {
-        *v -= mean;
-    }
-    let energy: f64 = onset.iter().map(|v| v * v).sum();
-    if energy / onset.len() as f64 <= 1e-12 {
-        return None;
-    }
-    let norm = energy / onset.len() as f64;
-    let raw = |period_s: f64| -> f64 {
-        let per = period_s / hop_s;
-        if per < 2.0 || per + 1.0 >= onset.len() as f64 {
-            return 0.0;
+        j ^= bit;
+        if i < j {
+            buf.swap(i, j);
         }
-        let mut acc = 0.0f64;
-        let mut count = 0usize;
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let ang = -2.0 * PI / len as f64;
+        let wlen = (ang.cos(), ang.sin());
         let mut i = 0usize;
-        while i as f64 + per + 1.0 < onset.len() as f64 {
-            let j = i as f64 + per;
-            let j0 = j.floor() as usize;
-            let frac = j - j0 as f64;
-            let b = onset[j0] * (1.0 - frac) + onset[j0 + 1] * frac;
-            acc += onset[i] * b;
-            count += 1;
-            i += 1;
-        }
-        if count == 0 {
-            0.0
-        } else {
-            acc / count as f64 / norm
-        }
-    };
-    let max_period = onset.len() as f64 * hop_s * 0.95;
-    let score = |bpm: f64| -> f64 {
-        let t = 60.0 / bpm;
-        let mut s = raw(t);
-        let mut w = 0.5;
-        for mult in [2.0, 4.0, 8.0] {
-            if t * mult < max_period {
-                s += w * raw(t * mult);
+        while i < n {
+            let mut w = (1.0f64, 0.0f64);
+            for j in 0..len / 2 {
+                let u = buf[i + j];
+                let v = buf[i + j + len / 2];
+                let vr = v.re * w.0 - v.im * w.1;
+                let vi = v.re * w.1 + v.im * w.0;
+                buf[i + j] = Complex {
+                    re: u.re + vr,
+                    im: u.im + vi,
+                };
+                buf[i + j + len / 2] = Complex {
+                    re: u.re - vr,
+                    im: u.im - vi,
+                };
+                let nw = (
+                    w.0 * wlen.0 - w.1 * wlen.1,
+                    w.0 * wlen.1 + w.1 * wlen.0,
+                );
+                w = nw;
             }
-            w *= 0.5;
+            i += len;
         }
-        s
-    };
-    let range = (around * 0.02).clamp(1.0, 3.0);
-    let mut best = (f64::NEG_INFINITY, around);
-    // grossier à 0.02 BPM puis fin à 0.002 BPM
-    let mut b = (around - range).max(30.0);
-    let hi = (around + range).min(220.0);
-    while b <= hi {
-        let s = score(b);
-        if s > best.0 {
-            best = (s, b);
-        }
-        b += 0.02;
+        len <<= 1;
     }
-    let center = best.1;
-    let mut b = (center - 0.04).max(30.0);
-    let hi_fine = (center + 0.04).min(220.0);
-    while b <= hi_fine {
-        let s = score(b);
-        if s > best.0 {
-            best = (s, b);
-        }
-        b += 0.002;
-    }
-    if !best.0.is_finite() {
-        return None;
-    }
-    Some((best.1, best.0, score(around)))
 }
 
 #[cfg(test)]
@@ -311,7 +520,8 @@ mod tests {
                     break;
                 }
                 let t = i as f32 / rate as f32;
-                pcm[start + i] = (1.0 - i as f32 / 2000.0) * (t * 2.0 * std::f32::consts::PI * 1000.0).sin();
+                pcm[start + i] =
+                    (1.0 - i as f32 / 2000.0) * (t * 2.0 * std::f32::consts::PI * 1000.0).sin();
             }
         }
         let bpm = estimate(&pcm, 1, rate, 0.0, 4.0).expect("tempo");

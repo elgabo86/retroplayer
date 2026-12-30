@@ -51,11 +51,16 @@ Standalone repository `elgabo86/retroplayer`: the application and
   slices either the loop only (`Boucle`) or the whole track (`Tout`) on a
   bar-aligned grid (4/8/16/32/64 targets, bars of 4 beats when applicable) or
   automatically on detected attacks, with one waveform tile per slice and an
-  editable BPM (5 ms RMS onsets, folded to 60–180 and snapped to whole 4/4
-  bars of the loop when autocorrelation still agrees, then a local 2 ms/6 ms
-  harmonic refinement when it gains ≥ 15 % — Yoshi SNES Underground = 97.66 BPM
-  / 18 bars, Ape Escape Fossil Field = 163.57 BPM, DKR Player Select (Taj) =
-  90.98 BPM; `/2`, `x2`, `auto` — changing it recomputes the grid); clicking
+  editable BPM (5 ms RMS onsets; 60–220 BPM autocorrelation anchor folded to
+  60–180, then a phase-coherent FFT/DFT refinement of 8 tempo harmonics within
+  ±8 %, each candidate confirmed by a temporal comb on the smoothed onset, and
+  snapped to whole 4/4 bars only within 0.03 bar when the coherent score stays
+  ≥ 97 % — Yoshi SNES Underground = 97.66 BPM / 18 bars, Ape Escape Fossil
+  Field = 165.00 BPM / 116 bars, T-Rex's Lair = 118.74, DKR Player Select (Taj)
+  = 90.98 BPM; `/2`, `x2`, `auto` — changing it recomputes the grid); the grid
+  is also phase-shifted onto the detected attacks (about 40 ms before them on
+  Fossil Field before the fix), absorbing sub-beat leading phase into the
+  first slice rather than creating a tiny intro pad; clicking
   pads chains them at the next slice seam, sample-accurate and in rhythm;
   **Mono** mode makes each key/click take over immediately and restarts the
   clicked slice from its beginning (retrigger, never resumes mid-slice);
@@ -174,15 +179,17 @@ database).
   loop seam inside the audio callback (including the crossfade path, which
   blends the tail of the current slice into the next slice's start), so
   clicking several pads ahead chains them in order without gaps; Mono switches
-  through `shared.seek` and restarts the clicked slice from its start; BPM
-  comes from mean-centred onset autocorrelation on a 5 ms RMS envelope
-  (`tempo::estimate`, folded to 60–180 BPM, snapped to whole 4/4 bars of the
-  loop only when the snapped tempo keeps at least 85 % of the raw
-  autocorrelation score, then locally refined with a 2 ms/6 ms sliding envelope
-  and harmonic autocorrelation sum when the score gain is ≥ 15 %; Yoshi SNES
-  Underground = 97.66 BPM / 18 bars, Ape Escape Fossil Field = 163.57 BPM, DKR
-  Walrus Cove = 97.94 BPM, Player Select (Taj) = 90.98 BPM), auto slices from
-  onset peaks (`slice::detect_slices`);
+  through `shared.seek` and restarts the clicked slice from its start. BPM
+  uses a 5 ms RMS onset envelope: an autocorrelation anchor (60–220 folded to
+  60–180) followed by a phase-coherent FFT/DFT refinement within ±8 % over 8
+  tempo harmonics (weights 1/k), with candidates refined by exact DFT and
+  ranked by a temporal comb (smoothed onset sampled on the beat grid minus
+  global mean, best phase); the same pass returns the beat phase used to align
+  pad cuts. Bars snap only within 0.03 bar when the coherent score stays
+  ≥ 97 % (Yoshi SNES Underground = 97.66 BPM / 18 bars, Ape Escape Fossil
+  Field = 165.00 BPM / 116 bars, T-Rex's Lair = 118.74, DKR Walrus Cove = 97.99
+  BPM, Player Select (Taj) = 90.98 BPM), auto slices from onset peaks
+  (`slice::detect_slices`);
   grid slices snap to bars (or beats), so fixing the BPM fixes the cut
   positions.
 - `.m3u` files are 0-indexed (GBS): zxtune counts from 1 (`#0` is invalid),

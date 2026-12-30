@@ -258,22 +258,31 @@ bas.
   (4 temps) quand la zone en compte plusieurs, sinon sur les temps
   (`ensure_pad_slices`, dernière tranche partielle possible, max 128 tranches)
   ou **Auto** (`slice::detect_slices` : attaques RMS 10 ms, pics au-dessus du
-  seuil espacés de ≥ 120 ms, jusqu'à 31 tranches). BPM estimé en tâche de fond
-  (`tempo::estimate`, enveloppe RMS **5 ms** — 10 ms lissait les attaques des
-  breakbeats et donnait l'alias 2/3 : Ape Escape « Fossil Field » 109,5 au
-  lieu de 163,6 BPM —, onset centré, balayage 60–220 puis repli conventionnel
-  dans 60–180 et **calage sur un nombre entier de mesures 4/4** de la boucle,
-  validé par l'autocorrélation : le tempo recalé doit garder ≥ 85 % du score
-  brut, sinon on tordrait un vrai tempo (vécu DKR N64 « Walrus Cove » : 98,15
-  → 99,70, score 0,54 → −0,02, découpage qui dérivait d'une seconde) — Yoshi
-  SNES « Underground » = 97,66 BPM / 18 mesures, et non 96,95 ni 194 ; mesure
-  sur la boucle seule, pas l'avant-boucle), puis **affinage local** sur une
-  enveloppe glissante 2 ms / 6 ms avec somme harmonique des autocorrélations
-  (1, 2, 4, 8 temps) quand le gain de score est ≥ 15 % : corrige la dérive
-  DKR « Player Select (Taj) » 90,705 → 90,979 BPM (coupes qui glissaient
-  d'un quart de temps sur 42 s) sans toucher Underground / Fossil Field) ;
-  affiché dans un champ éditable (`bpm_scale`, boutons `/2`, `x2`, `auto`) : corriger le tempo
-  recalcule la grille de découpe. Un clic gauche (ou touche
+  seuil espacés de ≥ 120 ms, jusqu'à 31 tranches). La grille est aussi
+  **décalée de la phase des attaques** (`bpm_phase` renvoyé par
+  `tempo::estimate_info`, phase du peigne temporel) : les coupes tombent sur
+  les temps au lieu de ~40 ms avant l'attaque (vécu Ape Escape « Fossil
+  Field », coupures perçues à côté) ; une phase inférieure à un temps est
+  absorbée dans la première tranche (pas de micro-pad d'intro). BPM estimé en
+  tâche de fond (`tempo::estimate`, enveloppe RMS **5 ms** — 10 ms lissait les
+  attaques des breakbeats et donnait l'alias 2/3 —, onset centré) en deux
+  temps : **ancre par autocorrélation** 60–220 puis repli 60–180 pour l'ordre
+  de grandeur et l'octave (Yoshi SNES « Underground » = 97,66 BPM / 18
+  mesures ; « Walrus Cove » = 97,99), puis **affinage cohérent en phase** dans
+  ±8 % autour de l'ancre : FFT/DFT des onsets aux 8 harmoniques du temps
+  (poids 1/k) maximisée sur la phase du temps, chaque candidat (y compris les
+  nombres entiers de mesures voisins) re-raffiné par DFT exacte et vérifié
+  par un **peigne temporel** (onset lissé ±25 ms sur la grille moins la
+  moyenne globale, phase balayée). Corrige le biais d'enveloppe (Ape Escape
+  « Fossil Field » : 163,57 → 165,00 BPM / 116 mesures ; « T-Rex's Lair » :
+  126,34 → 118,74 ; « Thick Jungle » : 120 → 118,66) sans sauter sur les
+  alias polyrythmiques 3/2 (Taj 90,98 et non 136,5) ni doubler Fossil Canyon
+  (61,96 / 19 mesures). Calage sur un nombre entier de mesures 4/4 seulement
+  à moins de 0,03 mesure et si le score cohérent garde ≥ 97 % (l'ancienne
+  tolérance de 2 % des mesures tordait Fossil Field de 164,0 à 163,57 pour
+  115 mesures au lieu de 116) ; mesure sur la boucle seule, pas
+  l'avant-boucle. Affiché dans un champ éditable (`bpm_scale`, boutons `/2`,
+  `x2`, `auto`) : corriger le tempo recalcule la grille. Un clic gauche (ou touche
   `1-4 / QWER / ASDF / ZXCV` pour les 16 premières) sur un pad :
   - hors mode pad, `Player::pad_enter` démarre la tranche cliquée
     immédiatement ; en mode pad actif, le pad cliqué s'enchaîne à la couture
