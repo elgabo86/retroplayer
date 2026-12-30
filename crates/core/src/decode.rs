@@ -311,11 +311,13 @@ fn compute_window(
     if crate::psf::length_fade(&track.file).is_some() && !crate::psf::is_n64_usf(&track.file) {
         return detect_window(pcm, channels, rate, total);
     }
-    // USF N64 : le rendu n'a pas de répétition fiable ; la lecture bouclée
-    // laisse le moteur tourner en continu (boucle naturelle des USF), sans
-    // fenêtre de saut.
+    // USF N64 : le moteur zxtune annonce la durée du rip (length/fade) comme
+    // boucle, mais le rendu contient souvent une vraie répétition (intro +
+    // boucle, ex. DKR « Fossil Canyon » : 7,65 s puis 73,60 s) que la même
+    // détection que les PSF retrouve sur l'enveloppe. Trouvée → fenêtre
+    // affichée/exportée et lecture PCM ; sinon repli sur la durée du rip.
     if crate::psf::is_n64_usf(&track.file) {
-        return (None, None);
+        return detect_window(pcm, channels, rate, total);
     }
     // `.m3u` : la durée annoncée est arrondie à la seconde, donc presque
     // toujours un peu courte. Le rendu contient plusieurs tours : on recale

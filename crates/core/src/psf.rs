@@ -3,8 +3,8 @@
 //! `length` (durée de lecture déclarée) et `fade` décrivent le rip. La lib
 //! zxtune rend en mode boucle (`looped=1`, sans fondu de fin) : le fondu n'est
 //! plus appliqué dans le PCM, mais `length` reste un repli d'affichage pour la
-//! sonde et `is_n64_usf` exclut les sets N64 de la détection de période (leur
-//! boucle naturelle est laissée au moteur live).
+//! sonde ; les sets N64 (USF) passent par la même détection de période que les
+//! PSF quand le rendu en contient une (sinon repli sur `length`).
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -87,9 +87,10 @@ pub fn length_fade(path: &Path) -> Option<(f64, f64)> {
     Some((length, get("fade").unwrap_or(0.0)))
 }
 
-/// Sets N64 (`.usf`/`.miniusf`) : même bloc `[TAG]`, mais leur boucle ne se
-/// détecte pas dans le rendu (mesuré 21/11 : corrélation max 0,28) → la piste
-/// boucle sur le fichier entier ; seul le fondu est retiré.
+/// Sets N64 (`.usf`/`.miniusf`) : même bloc `[TAG]` (durée + fondu du rip).
+/// Leur boucle se détecte quand le rendu contient une répétition nette (vécu
+/// 30/12 : DKR « Fossil Canyon », 7,65 s d'intro puis 73,60 s) ; sinon la piste
+/// boucle sur le fichier entier et seul le fondu est retiré.
 pub fn is_n64_usf(path: &Path) -> bool {
     matches!(
         path.extension()

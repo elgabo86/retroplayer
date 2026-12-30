@@ -3,7 +3,9 @@
 
 /// Estime le tempo (BPM) sur l'intervalle `[start, end]` en secondes.
 ///
-/// Enveloppe RMS par pas de 10 ms, onset = montée d'énergie en log, puis
+/// Enveloppe RMS par pas de 5 ms (10 ms lissait les attaques des breakbeats
+/// rapides et faisait gagner l'alias 2/3, ex. Ape Escape « Fossil Field » :
+/// 109,5 au lieu de 163,6 BPM), onset = montée d'énergie en log, puis
 /// autocorrélation des onsets centrés sur une période de 60–220 BPM. Un a
 /// priori log-normal autour de 140 BPM départage les octaves (60/120/240) et
 /// un léger bonus récompense les tempos dont la boucle tombe sur un nombre
@@ -21,7 +23,7 @@ pub fn estimate(pcm: &[f32], channels: u16, rate: u32, start: f64, end: f64) -> 
     if duration < 2.0 {
         return None;
     }
-    let hop = ((rate_f * 0.01).round() as usize).max(1);
+    let hop = ((rate_f * 0.005).round() as usize).max(1);
     let mut env = Vec::with_capacity((f1 - f0) / hop);
     let mut f = f0;
     while f + hop <= f1 {

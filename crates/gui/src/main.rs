@@ -203,6 +203,9 @@ struct App {
     window_title: String,
 
     view: View,
+    /// Colonne de gauche : playlist de l'archive ouverte (prend le dessus à
+    /// l'ouverture) ou liste Catalogue / Téléchargés.
+    show_tracks: bool,
     cached: Vec<CachedRow>,
     pending_delete: Option<i64>,
     scroll_to_selected: bool,
@@ -228,9 +231,11 @@ struct App {
 
     /// Vitesse de lecture (1.0 = normale), persistante entre pistes.
     speed: f32,
+    /// Hauteur ajoutée au plan d'activité des canaux (étiré à la souris).
+    map_extra: f32,
 
-    /// Pad rythmique : découpe de la boucle affichée en parties égales.
-    pad_open: bool,
+    /// Pad rythmique : découpe de la boucle ou de toute la piste.
+    pad_whole: bool,
     pad_parts: usize,
     pad_auto: bool,
     pad_auto_slices: Vec<LoopWindow>,
@@ -242,13 +247,11 @@ struct App {
     pad_slices_key: (f64, f64, usize, usize),
     pad_pending: Vec<usize>,
     pad_turn_seen: u64,
-    /// Mono : un seul pad « suivant » (un nouveau clic remplace le suivant) ;
-    /// sinon file FIFO de plusieurs pads d'avance.
+    /// Mono : prise directe sur la tranche choisie avec aimant sur le temps ;
+    /// sinon file FIFO de plusieurs pads à la couture suivante.
     pad_mono: bool,
     /// Correction manuelle du BPM (facteur appliqué au BPM détecté).
     bpm_scale: f64,
-    /// La lecture globale jouait-elle quand le mode pad s'est ouvert ?
-    pad_was_playing: bool,
 }
 
 impl App {
@@ -328,6 +331,7 @@ impl App {
             focus_search: false,
             window_title: String::new(),
             view: View::Catalogue,
+            show_tracks: false,
             cached: Vec::new(),
             pending_delete: None,
             scroll_to_selected: false,
@@ -348,7 +352,8 @@ impl App {
             bpm: None,
             track_gen: 0,
             speed: 1.0,
-            pad_open: false,
+            map_extra: 0.0,
+            pad_whole: false,
             pad_parts: 16,
             pad_auto: false,
             pad_auto_slices: Vec::new(),
@@ -365,9 +370,13 @@ impl App {
             pad_turn_seen: 0,
             pad_mono: false,
             bpm_scale: 1.0,
-            pad_was_playing: false,
         };
         app.refresh_cached();
+        // au lancement, les archives déjà téléchargées sont plus utiles que
+        // le catalogue : on ouvre directement la vue Téléchargés
+        if !app.cached.is_empty() {
+            app.view = View::Cached;
+        }
         app
     }
 
@@ -453,6 +462,8 @@ impl App {
                     self.composer = composer;
                     self.album = album;
                     self.track_ordinal = None;
+                    // la playlist de l'archive ouverte prend le dessus
+                    self.show_tracks = true;
                     self.loading_track = None;
                     self.busy = false;
                     self.progress = 1.0;
@@ -566,6 +577,11 @@ impl App {
                         let t = &self.tracks[ordinal];
                         (t.file.clone(), t.subsong)
                     });
+                    // une fenêtre USF détectée dans le rendu est bouclée sur
+                    // le PCM (le driver N64 boucle sur la durée totale du rip,
+                    // pas sur la période musicale trouvée)
+                    let usf_window = decoded.window.is_some()
+                        && retroplayer_core::psf::is_n64_usf(&source_track.0);
                     self.pcm = Some(pcm);
                     self.pcm_channels = channels;
                     self.pcm_rate = rate;
@@ -576,7 +592,6 @@ impl App {
                     self.channel_mask = 0;
                     self.bpm = None;
                     self.bpm_scale = 1.0;
-                    self.pad_was_playing = false;
                     self.track_gen = self.track_gen.wrapping_add(1);
                     self.activity = None;
                     self.activity_axis = (0.0, 0.0);
@@ -610,7 +625,7 @@ impl App {
                                 looping,
                                 true,
                                 stream_track,
-                                !custom_window,
+                                !custom_window && !usf_window,
                             );
                             player.set_volume(volume);
                             player.set_channel_mask(0);
@@ -620,17 +635,6 @@ impl App {
                         None => status = "Sortie audio indisponible".into(),
                     }
                     self.status = status;
-                    if self.pad_open {
-                        // une piste chargée alors que le pad est ouvert ne doit
-                        // pas jouer toute seule par-dessus le mode pad
-                        if let Some(player) = self.player.as_mut() {
-                            if !player.is_paused() && !player.exhausted() {
-                                player.toggle_pause();
-                            }
-                        }
-                        self.pad_was_playing = true;
-                        self.status = "Mode pad — clique une tranche".into();
-                    }
                     self.refresh_view(true);
                 }
                 Msg::Deleted(id, bytes) => {
@@ -778,17 +782,15 @@ impl App {
     /// boucle au bord droit, waveform de la boucle, pas du rendu complet) ; en
     /// mode pad, la boucle de base découpée.
     fn displayed_axis(&self) -> (f64, f64) {
-        if self.pad_active {
-            (0.0, self.pad_base.end.clamp(0.0, self.pcm_total))
-        } else {
-            display_axis(self.looping, self.loop_window, self.pcm_total)
-        }
+        display_axis(self.looping, self.loop_window, self.pcm_total)
     }
 
-    /// Fenêtre découpée par le pad : la boucle elle-même (pas l'avant-boucle),
-    /// ou le rendu complet quand la boucle est coupée.
+    /// Fenêtre découpée par le pad : choix « Boucle » (fenêtre de boucle
+    /// seule, si la boucle est active) ou « Tout » (piste entière), avec repli
+    /// sur le rendu complet quand aucune boucle valide.
     fn pad_source_window(&self) -> LoopWindow {
-        if self.looping
+        if !self.pad_whole
+            && self.looping
             && self.pcm_total > 0.0
             && self.loop_window.end > self.loop_window.start + 0.05
         {
@@ -891,8 +893,8 @@ impl App {
         }
     }
 
-    /// (Re)découpe la boucle affichée en `pad_parts` parties égales et calcule
-    /// la mini-waveform de chaque tuile.
+    /// (Re)découpe la zone choisie (boucle ou piste entière) en `pad_parts`
+    /// parties et calcule la mini-waveform de chaque tuile.
     fn ensure_pad_slices(&mut self) {
         let base = if self.pad_active {
             self.pad_base
@@ -957,8 +959,27 @@ impl App {
                 while (len / step).ceil() as usize > 128 {
                     step *= 2.0;
                 }
+                // sur toute la piste, la grille part du début de la boucle pour
+                // que les coupes restent calées sur les mesures de la musique
+                let loop_in = self.looping
+                    && self.loop_window.end > self.loop_window.start + 0.05
+                    && self.loop_window.start > base.start + 0.001
+                    && self.loop_window.start < base.end;
+                let origin = if loop_in {
+                    self.loop_window.start
+                } else {
+                    base.start
+                };
+                let offset = (origin - base.start).rem_euclid(step);
                 let mut v = Vec::new();
                 let mut t = base.start;
+                if offset > 0.001 {
+                    let e = (base.start + offset).min(base.end);
+                    if e > t + 0.001 {
+                        v.push(LoopWindow { start: t, end: e });
+                    }
+                    t = e;
+                }
                 while t < base.end - 0.001 {
                     let e = (t + step).min(base.end);
                     if e > t + 0.001 {
@@ -1010,50 +1031,6 @@ impl App {
         self.refresh_view(false);
     }
 
-    fn toggle_pad_view(&mut self, open: bool) {
-        if open {
-            if self.pcm.is_none() {
-                self.status = "Joue une piste pour ouvrir le pad rythmique".into();
-                return;
-            }
-            self.pad_open = true;
-            // en mode pad, la lecture globale s'arrête : seuls les pads jouent
-            if let Some(p) = self.player.as_mut() {
-                let playing = p.total() > 0.0 && !p.is_paused() && !p.exhausted();
-                self.pad_was_playing = playing;
-                if playing {
-                    p.toggle_pause();
-                }
-            }
-            self.ensure_pad_slices();
-            self.status = if self.pad_was_playing {
-                "Pad — lecture globale en pause : clique un pad".into()
-            } else {
-                "Pad — clique un pad pour jouer une tranche".into()
-            };
-        } else {
-            self.pad_open = false;
-            let was_playing = self.pad_was_playing;
-            if self.pad_active {
-                self.leave_pad();
-                if !was_playing {
-                    if let Some(p) = self.player.as_mut() {
-                        if !p.is_paused() {
-                            p.toggle_pause();
-                        }
-                    }
-                }
-            } else if was_playing {
-                if let Some(p) = self.player.as_mut() {
-                    if p.is_paused() {
-                        p.toggle_pause();
-                    }
-                }
-            }
-            self.pad_was_playing = false;
-        }
-    }
-
     /// Clic droit sur un pad : stoppe net la lecture des pads et vide la file.
     fn stop_pad_chain(&mut self) {
         if !self.pad_active {
@@ -1073,7 +1050,8 @@ impl App {
         let Some(pcm) = self.pcm.clone() else {
             return;
         };
-        let (a, b) = self.displayed_axis();
+        let b0 = self.pad_source_window();
+        let (a, b) = (b0.start, b0.end);
         let bounds = retroplayer_core::slice::detect_slices(
             &pcm,
             self.pcm_channels,
@@ -1110,7 +1088,9 @@ impl App {
     }
 
     /// Clique un pad : le premier clic entre en mode pad (en rythme, à la
-    /// couture de la tranche courante), les suivants s'enfilent dans l'ordre.
+    /// couture de la tranche courante), les suivants s'enfilent dans l'ordre ;
+    /// en mode Mono, chaque appui prend directement la main sur la tranche
+    /// choisie avec aimant sur le temps.
     fn trigger_pad(&mut self, idx: usize) {
         if self.pcm.is_none() {
             return;
@@ -1124,6 +1104,7 @@ impl App {
             start: slices.first().map(|s| s.start).unwrap_or(0.0),
             end: slices.last().map(|s| s.end).unwrap_or(0.0),
         };
+        let beat = self.effective_bpm().map(|b| 60.0 / b);
         let Some(player) = self.player.as_mut() else {
             return;
         };
@@ -1146,17 +1127,17 @@ impl App {
                     }
                 );
             }
+        } else if self.pad_mono {
+            // mono : prise directe sur la tranche choisie, calée sur la phase
+            // rythmique courante (aimant si appui un peu tôt/tard)
+            if player.pad_mono_take(slices[idx], beat) {
+                self.pad_pending.clear();
+                self.pad_turn_seen = player.loop_turns();
+                self.status = format!("Pad {} — direct (mono)", idx + 1);
+            }
         } else {
             let immediate = player.is_paused() || player.exhausted();
-            if self.pad_mono && !immediate {
-                // mono : un seul « suivant » en attente, un nouveau clic
-                // remplace celui qui attendait (changer d'avis)
-                if player.pad_replace(slices[idx]) {
-                    self.pad_pending.clear();
-                    self.pad_pending.push(idx);
-                    self.status = format!("Pad {} — suivant (mono)", idx + 1);
-                }
-            } else if player.pad_trigger(slices[idx]) {
+            if player.pad_trigger(slices[idx]) {
                 if immediate {
                     self.pad_pending.clear();
                     self.pad_turn_seen = player.loop_turns();
@@ -1198,9 +1179,10 @@ impl App {
                 i.key_pressed(egui::Key::P),
             )
         });
-        // pad rythmique : touches 1-4 / QWER / ASDF / ZXCV = 16 pads
+        // pad rythmique (toujours affiché au centre) : touches 1-4 / QWER /
+        // ASDF / ZXCV = 16 pads
         let mut pad_hit: Option<usize> = None;
-        if self.pad_open && self.pcm.is_some() {
+        if self.pcm.is_some() {
             const KEYS: [egui::Key; 16] = [
                 egui::Key::Num1,
                 egui::Key::Num2,
@@ -1228,17 +1210,19 @@ impl App {
             });
         }
         if p {
-            let open = !self.pad_open;
-            self.toggle_pad_view(open);
+            if self.pad_active {
+                self.leave_pad();
+                self.status = "Lecture — musique globale".into();
+            } else {
+                self.status = "Clique un pad pour jouer une tranche".into();
+            }
         }
         if let Some(idx) = pad_hit {
             self.trigger_pad(idx);
             return;
         }
         if space {
-            if self.pad_open && !self.pad_active {
-                self.status = "Mode pad : clique un pad pour jouer".into();
-            } else if let Some(player) = self.player.as_mut() {
+            if let Some(player) = self.player.as_mut() {
                 player.toggle_pause();
             }
         }
@@ -1280,18 +1264,22 @@ impl App {
             brand_mark(ui);
             ui.label(RichText::new("RetroPlayer").strong().size(17.0));
             ui.add_space(8.0);
-            if tab_button(ui, "Catalogue", self.view == View::Catalogue).clicked() {
+            if tab_button(ui, "Catalogue", self.view == View::Catalogue && !self.show_tracks)
+                .clicked()
+            {
                 self.view = View::Catalogue;
+                self.show_tracks = false;
             }
             if tab_button(
                 ui,
                 &format!("Téléchargés  {}", self.cached.len()),
-                self.view == View::Cached,
+                self.view == View::Cached && !self.show_tracks,
             )
             .on_hover_text("archives déjà extraites, conservées dans ~/.cache/retroplayer")
             .clicked()
             {
                 self.view = View::Cached;
+                self.show_tracks = false;
                 self.refresh_cached();
             }
             ui.separator();
@@ -1835,15 +1823,17 @@ impl App {
 
         if let Some(opening) = self.opening_title.clone() {
             let t = ui.ctx().input(|i| i.time);
-            ui.add_space(48.0);
+            let card_w = (ui.available_width() - 16.0).clamp(220.0, 440.0);
+            let bar_w = (card_w - 28.0).clamp(120.0, 390.0);
+            ui.add_space(18.0);
             ui.vertical_centered(|ui| {
                 Frame::new()
                     .fill(theme::CARD)
                     .stroke(Stroke::new(1.0, theme::LOOP.gamma_multiply(0.5)))
                     .corner_radius(14)
-                    .inner_margin(Margin::same(22))
+                    .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
-                        ui.set_max_width(440.0);
+                        ui.set_max_width(card_w);
                         ui.horizontal(|ui| {
                             let (r, _) =
                                 ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::hover());
@@ -1867,7 +1857,7 @@ impl App {
                         if self.progress >= 0.0 {
                             ui.add(
                                 ProgressBarInline::new(self.progress.clamp(0.0, 1.0))
-                                    .width(390.0)
+                                    .width(bar_w)
                                     .height(10.0),
                             );
                             ui.add_space(4.0);
@@ -1883,7 +1873,7 @@ impl App {
                         } else {
                             ui.add(
                                 ProgressBarInline::new(((t * 0.55) % 1.0) as f32)
-                                    .width(390.0)
+                                    .width(bar_w)
                                     .height(10.0),
                             );
                             ui.add_space(4.0);
@@ -1908,15 +1898,16 @@ impl App {
         }
 
         if self.tracks.is_empty() {
-            ui.add_space(36.0);
+            let empty_w = (ui.available_width() - 16.0).clamp(220.0, 430.0);
+            ui.add_space(18.0);
             ui.vertical_centered(|ui| {
                 Frame::new()
                     .fill(theme::CARD)
                     .stroke(Stroke::new(1.0, theme::BORDER))
                     .corner_radius(12)
-                    .inner_margin(Margin::same(18))
+                    .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
-                        ui.set_max_width(430.0);
+                        ui.set_max_width(empty_w);
                         ui.label(RichText::new("Aucune piste chargée").strong().size(15.0));
                         ui.add_space(6.0);
                         ui.label(
@@ -1934,6 +1925,13 @@ impl App {
         }
 
         let count = self.tracks.len();
+        // colonne numéro élargie quand on dépasse 99 pistes : sinon le
+        // numéro chevauche la durée (vécu 30/12 : « le numéro de track
+        // surpasse celui du temps »)
+        let num_extra = (count.max(1).to_string().len() as f32 - 2.0).max(0.0) * 11.0;
+        let num_cx = 22.0 + num_extra * 0.5;
+        let dur_x = 52.0 + num_extra;
+        let title_x = dur_x + 12.0;
         let mut to_play = None;
         let paused = self
             .player
@@ -1993,7 +1991,7 @@ impl App {
                         );
                     } else {
                         painter.text(
-                            Pos2::new(rect.left() + 22.0, rect.center().y),
+                            Pos2::new(rect.left() + num_cx, rect.center().y),
                             Align2::CENTER_CENTER,
                             format!("{}", i + 1),
                             FontId::new(10.0, FontFamily::Monospace),
@@ -2005,13 +2003,13 @@ impl App {
                         .map(util::fmt_time)
                         .unwrap_or_else(|| "—".into());
                     painter.text(
-                        Pos2::new(rect.left() + 52.0, rect.center().y),
+                        Pos2::new(rect.left() + dur_x, rect.center().y),
                         Align2::RIGHT_CENTER,
                         dur,
                         FontId::new(11.0, FontFamily::Monospace),
                         if playing { theme::ACCENT } else { theme::MUTED },
                     );
-                    let x = rect.left() + 64.0;
+                    let x = rect.left() + title_x;
                     let max_chars = (((rect.right() - x - 8.0) / 6.6).floor() as usize).max(8);
                     let title = truncate_chars(&t.title, max_chars);
                     let color = if loading {
@@ -2193,7 +2191,7 @@ impl App {
                 ui.add_space(4.0);
 
                 ui.horizontal(|ui| {
-                    for fmt in [Format::Mp3Vbr, Format::Flac] {
+                    for fmt in [Format::Mp3Vbr, Format::Mp3Cbr, Format::Flac] {
                         if pill_button(ui, fmt.label(), self.format == fmt, theme::ACCENT, true)
                             .on_hover_text(fmt.hint())
                             .clicked()
@@ -2386,6 +2384,7 @@ impl App {
         let scale = self.bpm_scale;
         let mono = self.pad_mono;
         let active = self.pad_active;
+        let whole = self.pad_whole;
         let slice_len = (base_end - base_start) / self.pad_slices.len().max(1) as f64;
         let slice_beats = bpm.map(|b| slice_len / (60.0 / b));
 
@@ -2393,8 +2392,9 @@ impl App {
             theme::section_header(ui, "PAD RYTHMIQUE");
             ui.label(
                 RichText::new(format!(
-                    "{}  ·  boucle {} -> {}  ·  {} tranches{}",
+                    "{}  ·  {} {} -> {}  ·  {} tranches{}",
                     title,
+                    if whole { "piste" } else { "boucle" },
                     util::fmt_time_cs(base_start),
                     util::fmt_time_cs(base_end),
                     self.pad_slices.len(),
@@ -2412,12 +2412,27 @@ impl App {
         });
         ui.add_space(4.0);
         let mut new_parts: Option<usize> = None;
+        let mut new_whole: Option<bool> = None;
         let mut do_auto = false;
         let mut new_mono: Option<bool> = None;
         let mut bpm_edit: Option<f64> = None;
         let mut scale_new: Option<f64> = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("ZONE").size(9.5).color(theme::MUTED));
+            if pill_button(ui, "Boucle", !whole, theme::LOOP, true)
+                .on_hover_text("découper seulement la boucle de la piste")
+                .clicked()
+            {
+                new_whole = Some(false);
+            }
+            if pill_button(ui, "Tout", whole, theme::ACCENT, true)
+                .on_hover_text("découper toute la piste, de 0 à la fin")
+                .clicked()
+            {
+                new_whole = Some(true);
+            }
+            ui.separator();
             ui.label(RichText::new("DÉCOUPE").size(9.5).color(theme::MUTED));
             if pill_button(ui, "Auto", auto, theme::LOOP, true)
                 .on_hover_text("découper sur les attaques détectées (style Fruity Slicer / Serato Sample)")
@@ -2479,8 +2494,10 @@ impl App {
             ui.separator();
             if pill_button(ui, "Mono", mono, theme::ACCENT, true)
                 .on_hover_text(
-                    "mono : un seul pad suivant en attente ; cliquer un autre pad \
-                     remplace celui qui attend (changer d'avis). Sinon file de plusieurs pads.",
+                    "mono : chaque appui (clavier ou clic) prend directement la main \
+                     sur la tranche choisie, calée sur la phase rythmique et aimantée \
+                     sur le temps si l'appui est un peu tôt ou tard. Sinon file de \
+                     plusieurs pads à la couture suivante.",
                 )
                 .clicked()
             {
@@ -2493,8 +2510,8 @@ impl App {
         ui.add_space(2.0);
         ui.label(
             RichText::new(if mono {
-                "Mono : un seul pad suivant en attente — cliquer un autre pendant que ça joue \
-                 remplace le suivant. Clic droit sur un pad : stopper l'enchaînement. \
+                "Mono : chaque appui prend directement la tranche choisie, calée sur le \
+                 tempo (aimant sur le temps si un peu tôt/tard). Clic droit : stopper. \
                  Touches 1-4 / QWER / ASDF / ZXCV."
             } else {
                 "Clique plusieurs pads à la suite : ils s'enchaînent au temps suivant \
@@ -2504,6 +2521,23 @@ impl App {
             .small()
             .weak(),
         );
+        if let Some(w) = new_whole {
+            if w != self.pad_whole {
+                self.leave_pad();
+                self.pad_whole = w;
+                self.pad_slices_key = (0.0, 0.0, 0, 0);
+                if self.pad_auto {
+                    self.auto_slice_pad();
+                } else {
+                    self.ensure_pad_slices();
+                    self.status = if w {
+                        "Pad : découpe de toute la piste".into()
+                    } else {
+                        "Pad : découpe de la boucle".into()
+                    };
+                }
+            }
+        }
         if do_auto {
             self.auto_slice_pad();
         } else if let Some(n) = new_parts {
@@ -2545,7 +2579,7 @@ impl App {
                 self.pad_pending.clear();
             }
             self.status = if m {
-                "Mode mono : un seul pad suivant".into()
+                "Mode mono : prise directe + aimant sur le temps".into()
             } else {
                 "Mode file : plusieurs pads s'enchaînent".into()
             };
@@ -2555,16 +2589,26 @@ impl App {
         let slices = self.pad_slices.clone();
         let peaks = self.pad_peaks.clone();
         let pending = self.pad_pending.clone();
-        let active_idx = if self.pad_active {
-            self.player.as_ref().and_then(|p| {
+        // pad actif = fenêtre en cours ; lecture globale = tranche sous la
+        // tête de lecture (le pad reste allumé et se colore pendant la piste)
+        let active_idx = self.player.as_ref().and_then(|p| {
+            if self.pad_active {
                 let w = p.window();
                 self.pad_slices.iter().position(|s| {
                     (s.start - w.start).abs() < 0.003 && (s.end - w.end).abs() < 0.003
                 })
-            })
-        } else {
-            None
-        };
+            } else if p.total() > 0.0 && !p.is_paused() {
+                let pos = p.position();
+                self.pad_slices
+                    .iter()
+                    .position(|s| pos >= s.start - 1e-4 && pos < s.end - 1e-4)
+                    .or_else(|| {
+                        (pos >= base_end - 1e-3).then(|| self.pad_slices.len().saturating_sub(1))
+                    })
+            } else {
+                None
+            }
+        });
         let active_progress = active_idx.and_then(|i| {
             self.player.as_ref().map(|p| {
                 let s = &self.pad_slices[i];
@@ -2808,6 +2852,38 @@ impl App {
 
         // --- ligne 2b : plan d'activité des canaux (façon playlist FL Studio)
         if total > 0.0 && !self.channel_names.is_empty() {
+            // poignée d'étirement vertical au-dessus du plan des canaux
+            let (hr, hresp) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), 10.0),
+                Sense::click_and_drag(),
+            );
+            if hresp.hovered() || hresp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if hresp.dragged() {
+                self.map_extra = (self.map_extra - hresp.drag_delta().y).clamp(0.0, 640.0);
+                ui.ctx().request_repaint();
+            }
+            if hresp.double_clicked() {
+                self.map_extra = 0.0;
+            }
+            let hp = ui.painter_at(hr);
+            let col = if hresp.hovered() || hresp.dragged() {
+                theme::ACCENT
+            } else {
+                theme::BORDER
+            };
+            let cx = hr.center().x;
+            let cy = hr.center().y;
+            hp.rect_filled(
+                Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(46.0, 3.0)),
+                CornerRadius::same(2),
+                col,
+            );
+            hresp.on_hover_text(
+                "glisser pour étirer le plan des canaux en hauteur \
+                 (double-clic : hauteur par défaut)",
+            );
             let rows = self
                 .activity
                 .as_ref()
@@ -2833,6 +2909,7 @@ impl App {
                     looping,
                     mask: self.channel_mask,
                     analyzing,
+                    extra: self.map_extra,
                 },
             );
             if let Some(t) = out.seek {
@@ -2853,7 +2930,7 @@ impl App {
         let ab_a = self.ab_a;
         let ab_b = self.ab_b;
         let has_ab = ab_a.is_some() || ab_b.is_some();
-        let pad_open = self.pad_open;
+        let pad_active = self.pad_active;
         let can_pad = self.pcm.is_some() && total > 0.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -2894,8 +2971,12 @@ impl App {
             {
                 toggle_loop = true;
             }
-            if pill_button(ui, "Pad", pad_open, theme::ACCENT, can_pad)
-                .on_hover_text("découper la boucle en pads rythmiques (P)")
+            if pill_button(ui, "Pad", pad_active, theme::ACCENT, can_pad)
+                .on_hover_text(if pad_active {
+                    "quitter le mode pad et reprendre la lecture globale (P)"
+                } else {
+                    "le pad est toujours affiché au centre — clique une tranche pour jouer (P)"
+                })
                 .clicked()
             {
                 toggle_pad = true;
@@ -3120,9 +3201,7 @@ impl App {
             self.status = "Lecture — boucle A/B".into();
         }
         if toggle_pause {
-            if self.pad_open && !self.pad_active {
-                self.status = "Mode pad : clique un pad pour jouer".into();
-            } else if let Some(p) = self.player.as_mut() {
+            if let Some(p) = self.player.as_mut() {
                 p.toggle_pause();
             }
         }
@@ -3141,8 +3220,12 @@ impl App {
             };
         }
         if toggle_pad {
-            let open = !self.pad_open;
-            self.toggle_pad_view(open);
+            if self.pad_active {
+                self.leave_pad();
+                self.status = "Lecture — musique globale".into();
+            } else {
+                self.status = "Clique un pad pour jouer une tranche".into();
+            }
         }
         if let Some(v) = vol {
             if let Some(p) = self.player.as_mut() {
@@ -3216,7 +3299,7 @@ impl eframe::App for App {
         let map_h = if self.channel_names.is_empty() {
             0.0
         } else {
-            channel_map_height(self.channel_names.len()) + 6.0
+            channel_map_height(self.channel_names.len(), self.map_extra) + 10.0
         };
         let player_h = if self.channel_names.is_empty() {
             144.0
@@ -3242,10 +3325,70 @@ impl eframe::App for App {
                     .inner_margin(Margin::same(10)),
             )
             .show(ui, |ui| {
+                let mut back = false;
+                let mut open_playlist = false;
+                ui.horizontal(|ui| {
+                    if self.show_tracks {
+                        if ui
+                            .add(
+                                Button::new(RichText::new("Retour").size(12.0))
+                                    .corner_radius(8)
+                                    .min_size(Vec2::new(0.0, 24.0)),
+                            )
+                            .on_hover_text("revenir au catalogue / téléchargés")
+                            .clicked()
+                        {
+                            back = true;
+                        }
+                        ui.label(RichText::new("Playlist").strong().size(13.0));
+                    } else {
+                        ui.label(
+                            RichText::new(match self.view {
+                                View::Catalogue => "Catalogue",
+                                View::Cached => "Téléchargés",
+                            })
+                            .strong()
+                            .size(13.0),
+                        );
+                        if self.tracks_entry.is_some() && !self.tracks.is_empty() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(format!(
+                                                "Playlist ({})",
+                                                self.tracks.len()
+                                            ))
+                                            .size(12.0),
+                                        )
+                                        .corner_radius(8)
+                                        .min_size(Vec2::new(0.0, 24.0)),
+                                    )
+                                    .on_hover_text("revenir à la playlist de l'archive ouverte")
+                                    .clicked()
+                                {
+                                    open_playlist = true;
+                                }
+                            });
+                        }
+                    }
+                });
                 ui.add_space(2.0);
-                match self.view {
-                    View::Catalogue => self.entries_panel(ui),
-                    View::Cached => self.cached_panel(ui),
+                ui.separator();
+                ui.add_space(2.0);
+                if self.show_tracks {
+                    self.tracks_panel(ui);
+                } else {
+                    match self.view {
+                        View::Catalogue => self.entries_panel(ui),
+                        View::Cached => self.cached_panel(ui),
+                    }
+                }
+                if back {
+                    self.show_tracks = false;
+                }
+                if open_playlist {
+                    self.show_tracks = true;
                 }
             });
 
@@ -3267,25 +3410,7 @@ impl eframe::App for App {
                     .inner_margin(Margin::symmetric(16, 12)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if tab_button(ui, "Pistes", !self.pad_open).clicked() {
-                        self.toggle_pad_view(false);
-                    }
-                    if tab_button(ui, "Pad", self.pad_open)
-                        .on_hover_text("découper la boucle en pads rythmiques (P)")
-                        .clicked()
-                    {
-                        if !self.pad_open {
-                            self.toggle_pad_view(true);
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-                if self.pad_open {
-                    self.pad_panel(ui);
-                } else {
-                    self.tracks_panel(ui);
-                }
+                self.pad_panel(ui);
             });
 
         let want = match self.track_ordinal.and_then(|i| self.tracks.get(i)) {

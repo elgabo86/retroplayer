@@ -467,14 +467,20 @@ pub fn timeline(ui: &mut egui::Ui, v: TimelineView<'_>) -> TimelineOut {
 }
 
 
+fn channel_map_gap(lanes: usize) -> f32 {
+    if lanes <= 12 { 1.5 } else { 0.6 }
+}
+
 /// Hauteur du plan d'activité des canaux (partagée avec la taille du panneau
-/// lecteur pour éviter tout chevauchement).
-pub fn channel_map_height(lanes: usize) -> f32 {
+/// lecteur pour éviter tout chevauchement). `extra` est la hauteur ajoutée en
+/// étirant le graphique à la souris (poignée au-dessus).
+pub fn channel_map_height(lanes: usize, extra: f32) -> f32 {
     let n = lanes.max(1) as f32;
-    let gap = if n <= 12.0 { 1.5 } else { 0.4 };
+    let gap = channel_map_gap(lanes);
     let max_h = 84.0;
     let lane_h = ((max_h - gap * (n - 1.0)) / n).clamp(0.8, 9.0);
-    (n * lane_h + (n - 1.0) * gap).clamp(18.0, max_h + 2.0)
+    let base = (n * lane_h + (n - 1.0) * gap + 6.0).clamp(24.0, 92.0);
+    base + extra.clamp(0.0, 640.0)
 }
 
 fn nice_grid_step(total: f64) -> f64 {
@@ -500,6 +506,8 @@ pub struct ChannelMapView<'a> {
     pub looping: bool,
     pub mask: u64,
     pub analyzing: bool,
+    /// Hauteur ajoutée par étirement (poignée au-dessus du graphique).
+    pub extra: f32,
 }
 
 /// Plan d'activité des canaux façon playlist FL Studio : une piste par canal,
@@ -508,10 +516,10 @@ pub struct ChannelMapView<'a> {
 pub fn channel_map(ui: &mut egui::Ui, v: ChannelMapView<'_>) -> TimelineOut {
     let width = ui.available_width().max(120.0);
     let nlanes = v.lanes.max(1);
-    let gap = if nlanes <= 12 { 1.5 } else { 0.4 };
-    let max_h = 84.0;
-    let lane_h = ((max_h - gap * (nlanes as f32 - 1.0)) / nlanes as f32).clamp(0.8, 9.0);
-    let height = channel_map_height(v.lanes);
+    let gap = channel_map_gap(nlanes);
+    let height = channel_map_height(v.lanes, v.extra);
+    let inner_h = (height - 6.0).max(1.0);
+    let lane_h = ((inner_h - gap * (nlanes as f32 - 1.0)) / nlanes as f32).clamp(0.8, 64.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
     let hovered = resp.hovered() || resp.dragged();
     let anim = ui
@@ -597,34 +605,28 @@ pub fn channel_map(ui: &mut egui::Ui, v: ChannelMapView<'_>) -> TimelineOut {
         if let Some(row) = v.rows.get(lane) {
             let n = row.len();
             if n > 0 {
-                const THRESHOLD: f32 = 0.05;
-                let mut b = 0;
-                while b < n {
-                    if row[b] > THRESHOLD {
-                        let start = b;
-                        let mut peak = row[b];
-                        b += 1;
-                        while b < n && row[b] > THRESHOLD {
-                            if row[b] > peak {
-                                peak = row[b];
-                            }
-                            b += 1;
-                        }
-                        let x0 = inner.left() + start as f32 / n as f32 * inner.width();
-                        let x1 = inner.left() + b as f32 / n as f32 * inner.width();
-                        let block = Rect::from_min_max(
-                            Pos2::new(x0, lane_rect.top() + 0.4),
-                            Pos2::new((x0 + (x1 - x0).max(1.0)).min(lane_rect.right()), lane_rect.bottom() - 0.4),
-                        );
-                        let col = base.gamma_multiply(if muted {
-                            0.85
-                        } else {
-                            0.62 + 0.38 * peak
-                        });
-                        painter.rect_filled(block, CornerRadius::same(1), col);
-                    } else {
-                        b += 1;
+                const THRESHOLD: f32 = 0.04;
+                let step = inner.width() / n as f32;
+                let full_h = (lane_rect.height() - 0.6).max(1.0);
+                for (b, &peak) in row.iter().enumerate() {
+                    if peak <= THRESHOLD {
+                        continue;
                     }
+                    let x0 = inner.left() + b as f32 * step;
+                    let x1 = (x0 + (step * 0.88).max(0.8)).min(lane_rect.right());
+                    // hauteur proportionnelle au niveau : un canal étiré montre
+                    // les nuances d'intensité, pas seulement des blocs binaires
+                    let h = (full_h * (0.22 + 0.78 * peak.clamp(0.0, 1.0))).max(1.0);
+                    let block = Rect::from_min_max(
+                        Pos2::new(x0, lane_rect.bottom() - 0.3 - h),
+                        Pos2::new(x1, lane_rect.bottom() - 0.3),
+                    );
+                    let col = base.gamma_multiply(if muted {
+                        0.80
+                    } else {
+                        0.45 + 0.55 * peak.clamp(0.0, 1.0)
+                    });
+                    painter.rect_filled(block, CornerRadius::same(1), col);
                 }
             }
         } else if v.analyzing {

@@ -982,6 +982,68 @@ impl Player {
         true
     }
 
+    /// Mode mono : prend directement la main sur la tranche cliquée, sans
+    /// attendre la couture. La nouvelle tranche démarre à la même phase
+    /// rythmique que la précédente (dans la mesure `beat` si fourni), avec un
+    /// aimant sur le temps le plus proche quand on appuie un peu tôt ou tard
+    /// (± ~10 % d'un temps) pour garder le tempo. Bascule par `shared.seek`
+    /// dans la source déjà en cours : aucun trou audio.
+    pub fn pad_mono_take(&mut self, slice: LoopWindow, beat: Option<f64>) -> bool {
+        if !self.pad_active || self.pcm.is_none() {
+            return false;
+        }
+        let (s, e) = self.slice_samples(slice);
+        if e <= s {
+            return false;
+        }
+        let live = self.live.is_some();
+        let playing = !live && !self.paused && !self.sink.empty();
+        let cur = self.window();
+        let pos = self.position_abs();
+        self.cancel_queued_loop();
+        self.cancel_queued_segment();
+        self.shared.stop.store(0, Ordering::Relaxed);
+        self.looping = true;
+        self.paused = false;
+        self.shared.loop_start.store(s, Ordering::Relaxed);
+        self.shared.loop_end.store(e, Ordering::Relaxed);
+        self.shared.looping.store(true, Ordering::Relaxed);
+        if !playing {
+            // en pause / sortie vide / flux live : redémarrage franc sur la
+            // tranche cliquée
+            self.stop_live();
+            self.sink.stop();
+            self.queue_from(slice.start);
+            self.shared.loop_start.store(s, Ordering::Relaxed);
+            self.shared.loop_end.store(e, Ordering::Relaxed);
+            self.shared.looping.store(true, Ordering::Relaxed);
+            self.shared.pos.store(s, Ordering::Relaxed);
+            self.sink.play();
+            return true;
+        }
+        let cur_len = (cur.end - cur.start).max(0.001);
+        let mut rel = if pos >= cur.start {
+            (pos - cur.start).rem_euclid(cur_len)
+        } else {
+            0.0
+        };
+        if let Some(b) = beat.filter(|b| b.is_finite() && *b > 0.05) {
+            let q = (rel / b).round() * b;
+            let tol = (b * 0.16).clamp(0.045, 0.10);
+            if (rel - q).abs() <= tol {
+                rel = q;
+            }
+        }
+        let slen = slice.len().max(0.001);
+        let rel = rel.rem_euclid(slen).min(slen - 0.001);
+        let start_pos = (slice.start + rel).clamp(0.0, self.total.max(0.0));
+        let fps = (self.rate as f64 * self.channels as f64).max(1.0);
+        let target = (start_pos * fps).round() as i64;
+        self.shared.pos.store(target.max(0) as u64, Ordering::Relaxed);
+        self.shared.seek.store(target, Ordering::Relaxed);
+        true
+    }
+
     /// Remplace la tranche suivante en file (mode mono : un seul « suivant »,
     /// un nouveau clic change d'avis avant la couture).
     pub fn pad_replace(&mut self, slice: LoopWindow) -> bool {
@@ -1630,6 +1692,43 @@ mod tests {
         assert!(!p.is_paused(), "la tranche doit sonner immédiatement");
         assert!(p.pad_active());
         assert_eq!(p.pad_queue_len(), 0, "pas de clic mis en attente");
+    }
+
+    /// Mode mono : la nouvelle tranche prend la main immédiatement (pas de
+    /// clic mis en file), en gardant la phase rythmique courante.
+    #[test]
+    fn pad_mono_prend_la_main_directement() {
+        let Ok(mut p) = Player::new() else {
+            eprintln!("aucune sortie audio : test non applicable");
+            return;
+        };
+        let data = Arc::new(vec![0.0f32; 44_100 * 2]);
+        let base = LoopWindow {
+            start: 0.0,
+            end: 1.0,
+        };
+        p.load(data, 2, 44_100, 1.0, base, true, true, None, false);
+        let slices = vec![
+            LoopWindow {
+                start: 0.0,
+                end: 0.5,
+            },
+            LoopWindow {
+                start: 0.5,
+                end: 1.0,
+            },
+        ];
+        assert!(p.pad_enter(base, &slices, 0));
+        assert!(p.pad_mono_take(slices[1], Some(0.5)));
+        let w = p.window();
+        assert!(
+            (w.start - 0.5).abs() < 0.002 && (w.end - 1.0).abs() < 0.002,
+            "fenêtre {:?} au lieu de la tranche mono",
+            w
+        );
+        assert!(p.pad_active());
+        assert!(!p.is_paused());
+        assert_eq!(p.pad_queue_len(), 0, "pas de tranche en attente");
     }
 
     /// Un rendu commence souvent par quelques dizaines de ms de zéros (SPU) :

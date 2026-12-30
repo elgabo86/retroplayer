@@ -30,21 +30,29 @@ Standalone repository `elgabo86/retroplayer`: the application and
   markers, playhead halo, hover time bubble and click/drag seeking; the cursor
   returns to the loop start (not to 0) and shows the loop count;
 - channel activity map (FL Studio playlist-like): one lane per channel with
-  coloured blocks where each channel sounds, time grid, loop window and
-  playhead, analyser running in the background;
+  level-proportional coloured bars (960-column matrix), time grid, loop window
+  and playhead, analyser running in the background; the map height can be
+  dragged vertically (grip above the map, double-click resets);
 - playback speed control (0.5x–2x logarithmic slider, `1x` reset button,
   pitch follows speed like a turntable, kept across tracks);
-- rhythmic **Pad slicer** (Fruity Slicer / Serato Sample style): opens in the
-  central panel (`Pad` button or `P`) and pauses global playback while in pad
-  mode; slices the loop on a bar-aligned grid (4/8/16/32/64 targets, bars of
-  4 beats when the loop has several) or automatically on detected attacks,
-  shows one waveform tile per slice and an editable BPM (estimated from
-  onsets, folded to 60–180 and snapped to whole 4/4 bars of the loop — Yoshi
-  SNES Underground = 97.66 BPM / 18 bars; `/2`, `x2`, `auto` — changing it
-  recomputes the grid); clicking pads chains them at the next slice seam,
-  sample-accurate and in rhythm; **Mono** mode keeps a single next pad (a new
-  click replaces the pending one, change of mind); right-click stops the chain
-  immediately; keys 1-4/QWER/ASDF/ZXCV for the first 16 pads; leaving the pad
+- rhythmic **Pad slicer** (Fruity Slicer / Serato Sample style): always shown
+  in the central panel (tracks live in the left panel playlist view, with a
+  back button to Catalogue/Téléchargés; opening an archive makes the playlist
+  take over, and the app starts on Téléchargés when cached archives exist);
+  viewing the pad does not pause global playback — the tile under the playhead
+  is highlighted and shows progress while the track plays; the first pad click
+  stops global playback and starts its slice immediately; a **Zone** toggle
+  slices either the loop only (`Boucle`) or the whole track (`Tout`) on a
+  bar-aligned grid (4/8/16/32/64 targets, bars of 4 beats when applicable) or
+  automatically on detected attacks, with one waveform tile per slice and an
+  editable BPM (5 ms RMS onsets, folded to 60–180 and snapped to whole 4/4
+  bars of the loop — Yoshi SNES Underground = 97.66 BPM / 18 bars, Ape Escape
+  Fossil Field = 163.57 BPM; `/2`, `x2`, `auto` — changing it recomputes the
+  grid); clicking pads chains them at the next slice seam, sample-accurate and
+  in rhythm; **Mono** mode makes each key/click take over immediately at the
+  current rhythmic phase, with snap to the nearest beat when slightly early or
+  late; right-click stops the chain immediately; keys 1-4/QWER/ASDF/ZXCV for
+  the first 16 pads; `P` or the `Pad` transport button leaves pad mode and
   restores the base loop (and the natural zxtune stream when applicable);
 - visible download/extraction progress: spinner + progress bar on the archive
   row, centred progress card with archive title and stage, and status bar bar
@@ -100,8 +108,10 @@ Standalone repository `elgabo86/retroplayer`: the application and
 - click a track → decode (0.1–0.5 s) then play, looping enabled;
 - loop: player button, format window, detected period, or A/B window set with
   the mouse and remembered per track;
-- pad (`P` or the `Pad` button): slice the displayed loop (equal grid or Auto
-  on attacks), click pads in rhythm — they queue and start at the next seam;
+- pad (always in the centre): slice the loop or the whole track (Zone, grid or
+  Auto on attacks), click pads in rhythm — they queue and start at the next
+  seam, or with Mono take over immediately at the current phase; `P` or the
+  `Pad` button leaves pad playback and resumes the global track;
 - speed: slider in the transport row, `1x` reset;
 - export: target folder + "exporter la piste" (export track) or "exporter la
   boucle" (export loop) in MP3/FLAC.
@@ -138,7 +148,10 @@ database).
   files from the module directory.
 - Natural loop: `LiveStream` (producer thread + bounded ring) pulls PCM from
   `zx_player_render` with `looped=1`, with no PCM jump or fade. PCM mode
-  (`LoopSource`) remains for manual A/B and vgmstream.
+  (`LoopSource`) remains for manual A/B, vgmstream, and N64 USF when a musical
+  loop period is detected inside the rip (e.g. DKR Fossil Canyon: 7.65 s intro
+  then 73.60 s loop, shown on the progress bar; the N64 driver otherwise loops
+  on the full `length/fade`).
 - `.m3u` files round to the second: `loopdetect::refine_announced` snaps the
   period to the rendered audio (Kirby NES announces 38 s for 38.318 s).
 - Loop period detection refines on a 5 ms RMS envelope (SPC resampling shifts
@@ -147,10 +160,12 @@ database).
 - Pad slices use `Player`'s PCM loop source: queued slices are consumed at the
   loop seam inside the audio callback (including the crossfade path, which
   blends the tail of the current slice into the next slice's start), so
-  clicking several pads ahead chains them in order without gaps; BPM comes
-  from mean-centred onset autocorrelation (`tempo::estimate`, folded to
-  60–180 BPM and snapped to whole 4/4 bars of the loop; Yoshi SNES Underground
-  = 97.66 BPM / 18 bars), auto slices from onset peaks (`slice::detect_slices`);
+  clicking several pads ahead chains them in order without gaps; Mono switches
+  through `shared.seek` at the same beat phase with nearest-beat snap; BPM
+  comes from mean-centred onset autocorrelation on a 5 ms RMS envelope
+  (`tempo::estimate`, folded to 60–180 BPM and snapped to whole 4/4 bars of
+  the loop; Yoshi SNES Underground = 97.66 BPM / 18 bars, Ape Escape Fossil
+  Field = 163.57 BPM), auto slices from onset peaks (`slice::detect_slices`);
   grid slices snap to bars (or beats), so fixing the BPM fixes the cut
   positions.
 - `.m3u` files are 0-indexed (GBS): zxtune counts from 1 (`#0` is invalid),

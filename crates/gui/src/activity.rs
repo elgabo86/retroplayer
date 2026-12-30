@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use retroplayer_core::libzxtune;
 
 /// Nombre de colonnes de la matrice (résolution horizontale du plan).
-pub const BINS: usize = 480;
+pub const BINS: usize = 960;
 
 pub struct ChannelActivity {
     rows: Arc<Mutex<Vec<Vec<f32>>>>,

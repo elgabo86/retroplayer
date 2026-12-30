@@ -102,19 +102,26 @@ bas.
 - Barre supérieure : marque, onglets **Catalogue** / **Téléchargés** (badge du
   nombre d'archives en cache), recherche multi-mots (Ctrl F), filtre console,
   tri nom / console / date, bouton « Mettre à jour ».
-- Liste de gauche : lignes dessinées (pastille de console colorée stable par
-  console, point vert si l'archive est en cache), sélection = barre d'accent ;
-  double-clic → téléchargement, extraction, liste des pistes. Dans la vue
-  **Téléchargés**, ouvrir une archive ne bascule **pas** sur Catalogue : la
-  vue courante reste, seule la colonne centrale change (vécu 30/12 : « ça me
-  ramène dans le catalogue »).
-- Colonne centrale : en-tête de l'archive dont les pistes sont affichées
-  (`tracks_entry`, pas la sélection de gauche), compositeur/album/tags,
-  mini-égaliseur animé sur la piste en lecture, et **spinner + ligne ambrée**
-  pendant le chargement d'une piste (`loading_track`) : le clic suivant est
-  ignoré pendant qu'elle charge, et le lecteur affiche « Chargement · titre »
-  avec une barre indéterminée (demande user 30/12 : ne pas frustrer l'utilisateur
-  qui reclique).
+- Colonne de gauche : **deux vues séparées** (`show_tracks`) — la liste
+  **Catalogue / Téléchargés** (lignes dessinées, pastille de console colorée
+  stable par console, point vert si l'archive est en cache, sélection = barre
+  d'accent ; double-clic → téléchargement, extraction, playlist) ou la
+  **playlist** de l'archive ouverte (`tracks_panel` : en-tête `tracks_entry`,
+  compositeur/album/tags, mini-égaliseur animé sur la piste en lecture,
+  **spinner + ligne ambrée** pendant le chargement `loading_track` : le clic
+  suivant est ignoré pendant qu'elle charge, le lecteur affiche
+  « Chargement · titre » avec barre indéterminée). Ouvrir une archive
+  (`Msg::Tracks`) fait **prendre le dessus** à la playlist ; un bouton
+  `Retour` revient à la vue liste (Catalogue ou Téléchargés, badge
+  `Playlist (N)` pour y retourner), et cliquer un onglet Catalogue/Téléchargés
+  de la barre supérieure quitte aussi la playlist. La colonne numéro de la
+  liste des pistes s'élargit au-delà de 99 entrées pour ne pas chevaucher la
+  durée (`num_extra`). Dans la vue **Téléchargés**, ouvrir une archive ne
+  bascule **pas** sur Catalogue (vécu 30/12 : « ça me ramène dans le
+  catalogue »). **Au lancement**, si des archives sont déjà extraites,
+  l'application ouvre directement la vue **Téléchargés** au lieu du Catalogue.
+- Colonne centrale : **le pad rythmique en permanence** (plus d'onglet
+  Pistes/Pad).
 - **Téléchargement/extraction** : double-cliquer une archive non extraite passe
   par `Job::Open` → `archive::ensure` qui rapporte la progression (octets
   téléchargés / total si `Content-Length`, sinon indéterminé avec les Mo reçus ;
@@ -126,7 +133,7 @@ bas.
   laisse place à la liste des pistes dès `Msg::Tracks`.
 - Détails (droite) : fiche de l'archive sélectionnée à gauche (pastille console,
   date, tags, fichier/URL, statut cache + suppression), export (format MP3 VBR /
-  FLAC, dossier cible, boutons « Exporter la piste » / « Exporter la boucle »,
+  MP3 320 CBR / FLAC, dossier cible, boutons « Exporter la piste » / « Exporter la boucle »,
   mention des canaux coupés exclus de l'export), raccourcis clavier.
 - Lecteur (bas) : titre + archive réellement en lecture (`playing_title` /
   `playing_archive`, conservés même si une autre archive est ouverte pendant la
@@ -138,9 +145,12 @@ bas.
   « Démuter tout » à gauche (actif dès qu'un canal est coupé) pour remettre le
   masque à 0 et réactiver tous les canaux d'un coup. Au-dessus, le **plan
   d'activité** (`widgets::channel_map`, `activity.rs`) montre une ligne par canal
-  avec des blocs colorés là où le canal sonne, grille temporelle, fenêtre de
-  boucle et tête de lecture alignées sur la waveform (clic/glisser = seek ;
-  lignes qui apparaissent au fur et à mesure de l'analyse en tâche de fond).
+  avec des barres colorées proportionnelles au niveau (matrice 960 colonnes),
+  grille temporelle, fenêtre de boucle et tête de lecture alignées sur la
+  waveform (clic/glisser = seek ; lignes qui apparaissent au fur et à mesure de
+  l'analyse en tâche de fond). Sa hauteur est **étirable à la souris** par la
+  poignée au-dessus (`map_extra`, double-clic = hauteur par défaut) ; le
+  panneau lecteur suit (`channel_map_height(lanes, extra)`).
   La ligne de transport porte aussi le **contrôle de vitesse** (curseur
   logarithmique 0,5x–2,0x, bouton `1x` pour revenir à la normale, valeur
   conservée entre pistes ; `Player::set_speed` délègue à rodio, la hauteur
@@ -163,10 +173,16 @@ bas.
   curseur repart au début de la boucle (pas à 0) et la waveform est recalculée
   sur `[0, window.end]` (`waveform_range`). Hors boucle, l'axe reste le rendu
   complet. Basculer Boucle ou appliquer un A/B relance waveform + plan
-  d'activité + BPM sur le nouvel axe. Le pad, lui, découpe uniquement la boucle
-  (`pad_source_window`) sans l'avant-boucle (demandes user 30/12 : FF8 « boucle
-  juste mais visuellement fausse », puis « montre la partie avant la boucle
-  dans la progression »).
+  d'activité + BPM sur le nouvel axe. Le pad choisit sa **zone** : `Boucle`
+  seule (sans l'avant-boucle) ou `Tout` (piste entière), via `pad_source_window`
+  et `pad_whole` (demandes user 30/12 : FF8 « boucle juste mais visuellement
+  fausse », puis « montre la partie avant la boucle dans la progression »).
+  **USF N64** : `decode::compute_window` ne renvoie plus `None` par principe ;
+  il tente la détection de période comme les PSF (DKR « Fossil Canyon » :
+  intro 7,65 s puis boucle 73,60 s ; le progress bar affiche donc le début de
+  boucle). Quand une fenêtre USF est détectée, la lecture passe sur le PCM
+  (`usf_window` force `natural=false`) car zxtune boucle sur la durée totale du
+  rip (`length/fade`) et non sur la période musicale.
 - **A/B** : deux bords réglables à la souris, mémorisés par piste dans `loops`
   (`db.set_loop_window`) ; le bouton « piste entière » efface la ligne pour que
   le morceau complet redevienne accessible. Les marqueurs A/B brouillons sont
@@ -201,48 +217,54 @@ bas.
   immédiate, relâchement ×0,78. Les renderers sont créés dans le thread (jamais
   de gel de la GUI) ; un décalage > 140 ms (seek, boucle PCM) resynchronise par
   `seek_ms`. Les canaux coupés gardent leur mètre actif en gris.
-- **Pad rythmique (slicer, style Fruity Slicer / Serato Sample)** : onglet
-  **Pistes / Pad** au centre (ou bouton **Pad** du transport, touche `P`) —
-  seule la colonne centrale change, le lecteur reste visible. **En mode pad la
-  lecture globale s'arrête** (`toggle_pad_view` met la piste en pause ; charger
-  une piste pad ouvert la met aussi en pause ; le premier pad cliqué joue sa
-  tranche immédiatement ; en quittant le pad la lecture globale reprend si
-  elle jouait). La grille active n'est jamais remplacée sous les doigts par
+- **Pad rythmique (slicer, style Fruity Slicer / Serato Sample)** : colonne
+  centrale **en permanence** (les pistes sont passées en bas à gauche) ; le
+  bouton **Pad** du transport et la touche `P` quittent le mode pad actif pour
+  revenir à la lecture globale. **Afficher le pad ne coupe pas la musique** :
+  tant qu'on ne clique pas une tranche, la lecture globale continue ; la tuile
+  sous la tête de lecture est allumée avec sa progression pendant qu'elle joue
+  (`active_idx` hors `pad_active`). Le premier pad cliqué coupe la lecture
+  globale (PCM ou flux live) et joue sa tranche immédiatement (`Player::pad_enter`,
+  que la piste joue ou non : jamais de clic mis en file derrière la musique,
+  vécu 30/12) ; la grille active n'est jamais remplacée sous les doigts par
   l'arrivée asynchrone du BPM (`ensure_pad_slices` : tant que `pad_active`,
-  une clé différente attend la sortie du pad ; sinon quitter le pad rendait la
-  main à la musique entière, vécu 30/12). La boucle affichée (sans
-  l'avant-boucle, `pad_source_window`) est découpée en tuiles colorées avec
-  mini-waveform de chaque tranche : grille **4 / 8 / 16 / 32 / 64** calée sur
-  les **mesures** (4 temps) quand la boucle en compte plusieurs, sinon sur les
-  temps (`ensure_pad_slices`, dernière tranche partielle possible, max 128
-  tranches) ou **Auto** (`slice::detect_slices` : attaques RMS 10 ms, pics
-  au-dessus du seuil espacés de ≥ 120 ms, jusqu'à 31 tranches). BPM estimé en
-  tâche de fond (`tempo::estimate`, onset centré, balayage 60–220 puis repli
-  conventionnel dans 60–180 et **calage sur un nombre entier de mesures 4/4**
-  de la boucle : Yoshi SNES « Underground » = 97,66 BPM / 18 mesures, et non
-  96,95 ni 194 ; mesure sur la boucle seule, pas l'avant-boucle) ; affiché dans
-  un champ éditable (`bpm_scale`, boutons `/2`, `x2`, `auto`) : corriger le
-  tempo recalcule la grille de découpe. Un clic gauche (ou touche
+  une clé différente attend la sortie du pad). **Zone** : `Boucle` (fenêtre de
+  boucle seule, sans avant-boucle) ou `Tout` (piste entière, grille calée sur
+  le début de boucle pour rester alignée), via `pad_source_window` / `pad_whole` ;
+  `Auto` découpe la même zone. Découpe en tuiles colorées avec mini-waveform
+  de chaque tranche : grille **4 / 8 / 16 / 32 / 64** calée sur les **mesures**
+  (4 temps) quand la zone en compte plusieurs, sinon sur les temps
+  (`ensure_pad_slices`, dernière tranche partielle possible, max 128 tranches)
+  ou **Auto** (`slice::detect_slices` : attaques RMS 10 ms, pics au-dessus du
+  seuil espacés de ≥ 120 ms, jusqu'à 31 tranches). BPM estimé en tâche de fond
+  (`tempo::estimate`, enveloppe RMS **5 ms** — 10 ms lissait les attaques des
+  breakbeats et donnait l'alias 2/3 : Ape Escape « Fossil Field » 109,5 au
+  lieu de 163,6 BPM —, onset centré, balayage 60–220 puis repli conventionnel
+  dans 60–180 et **calage sur un nombre entier de mesures 4/4** de la boucle :
+  Yoshi SNES « Underground » = 97,66 BPM / 18 mesures, et non 96,95 ni 194 ;
+  mesure sur la boucle seule, pas l'avant-boucle) ; affiché dans un champ
+  éditable (`bpm_scale`, boutons `/2`, `x2`, `auto`) : corriger le tempo
+  recalcule la grille de découpe. Un clic gauche (ou touche
   `1-4 / QWER / ASDF / ZXCV` pour les 16 premières) sur un pad :
-  - hors mode pad, `Player::pad_enter` coupe la lecture globale (PCM ou flux
-    live) et démarre la tranche cliquée immédiatement, que la piste ait joué
-    ou non (jamais de clic mis en file derrière la musique en cours : vécu
-    30/12) ; en mode pad actif, le pad cliqué s'enchaîne à la couture suivante ;
-  - en mode pad, `Player::pad_trigger` pousse la tranche dans une file FIFO
-    (`Shared::pad_queue`, verrou pris seulement à la couture) : plusieurs pads
-    cliqués d'avance s'enchaînent dans l'ordre ; file vide = la dernière tranche
-    se répète. **Mode Mono** (`pad_mono`) : un seul « suivant » en attente,
-    `Player::pad_replace` remplace ce suivant si on clique un autre pad pendant
-    que ça joue (changer d'avis). **Clic droit** sur un pad : `Player::pad_stop`
-    vide la file et met la sortie en pause immédiatement (stoppe
-    l'enchaînement ; le pad suivant cliqué repart tout de suite). Les pads en
-    attente portent un badge d'ordre, le pad actif un halo et sa progression ;
-    la file affichée est synchronisée sur `loop_turns` (chaque couture = un
-    tour). Changer de découpe, de BPM ou quitter l'onglet Pad
-    (`Player::pad_leave`) rend la boucle de base et, si elle bouclait
-    naturellement, reprend le flux zxtune à la position courante. En mode pad le
-    visualiseur de niveaux est en veille (il suit le flux live) ; le plan
-    d'activité reste affiché.
+  - hors mode pad, `Player::pad_enter` démarre la tranche cliquée
+    immédiatement ; en mode pad actif, le pad cliqué s'enchaîne à la couture
+    suivante (`Player::pad_trigger`, file FIFO `Shared::pad_queue`, verrou pris
+    seulement à la couture) : plusieurs pads cliqués d'avance s'enchaînent dans
+    l'ordre ; file vide = la dernière tranche se répète. **Mode Mono**
+    (`pad_mono`) : chaque appui (clavier ou clic) prend directement la main sur
+    la tranche choisie (`Player::pad_mono_take`) par `shared.seek` dans la
+    source en cours (aucun trou), à la même phase rythmique que la tranche
+    précédente, avec aimant sur le temps le plus proche si l'appui est un peu
+    tôt ou tard (± 4,5–10 % d'un temps) pour garder le tempo. **Clic droit**
+    sur un pad : `Player::pad_stop` vide la file et met
+    la sortie en pause immédiatement (stoppe l'enchaînement ; le pad suivant
+    cliqué repart tout de suite). Les pads en attente portent un badge d'ordre,
+    le pad actif un halo et sa progression ; la file affichée est synchronisée
+    sur `loop_turns` (chaque couture = un tour). Changer de découpe, de zone, de
+    BPM ou quitter le mode pad (`Player::pad_leave`) rend la boucle de base et,
+    si elle bouclait naturellement, reprend le flux zxtune à la position
+    courante. En mode pad le visualiseur de niveaux est en veille (il suit le
+    flux live) ; le plan d'activité reste affiché.
 - Export : dossier cible (dossier Musique XDG + `RetroPlayer`), MP3 (VBR
   `-q:a 0` ou CBR 320) ou FLAC via ffmpeg, tagué titre / compositeur / album.
   Deux boutons : **piste** (rendu complet) et **boucle** (fenêtre active
